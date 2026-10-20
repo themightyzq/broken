@@ -152,8 +152,7 @@ that channel's output regardless of what the other channel is doing. Verify with
 `broken_fx_check` (console-app gate, `ctest` target) and `broken_fx_ui_snapshot`
 (look-and-feel regression gate, same pattern as `broken_ui_snapshot`).
 
-## Tiered-model note (from user-global CLAUDE.md)
+## Tiered-model split for Broken
 Architecture, class contracts, Chain/Voice/Tape integration, CMake, and gate reviews stay
 top-tier. Sonnet subagents implement well-specified DSP classes/tests, analyzer
-extensions, and GUI from PANEL.md — specs must be self-contained with file whitelists and
-verification commands.
+extensions, and GUI from PANEL.md.
