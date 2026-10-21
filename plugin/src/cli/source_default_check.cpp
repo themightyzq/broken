@@ -111,6 +111,44 @@ int main()
         check (ratio > 1.2, "fresh VST3 instance: the note is broadband noise, not a pitched tone (diff/energy > 1.2; a sine is ~0.01)");
     }
 
+    // the editor's own trigger (2026-10-20, workspace CLAUDE.md section 4): Broken has no
+    // on-screen MidiKeyboardState; its PLAY toggle (MangleView, "play.hold") is how a user
+    // plays it without a controller. With an empty MIDI buffer it must sound too, and stop
+    // when released. auval, pluginval and preset sweeps all pass on an instrument that is
+    // silent to its own trigger.
+    {
+        auto p = make (AP::wrapperType_VST3);
+        const double sr = 48000.0;
+        const int block = 512;
+        p->setPlayConfigDetails (2, 2, sr, block);
+        p->prepareToPlay (sr, block);
+        auto* play = p->apvts.getParameter ("play.hold");
+        juce::AudioBuffer<float> buf (2, block);
+        juce::MidiBuffer empty;
+        const auto peakOver = [&] (int blocks)
+        {
+            float pk = 0.0f;
+            for (int b = 0; b < blocks; ++b)
+            {
+                buf.clear();
+                empty.clear();
+                p->processBlock (buf, empty);
+                pk = std::max (pk, buf.getMagnitude (0, 0, block));
+            }
+            return pk;
+        };
+        const float idle = peakOver (20);
+        play->setValueNotifyingHost (1.0f);
+        const float held = peakOver (40);
+        play->setValueNotifyingHost (0.0f);
+        peakOver (200); // ~2 s for the release to finish
+        const float released = peakOver (20);
+        std::cout << "  PLAY latch: idle peak=" << idle << " held peak=" << held << " released peak=" << released << "\n";
+        check (idle < 1.0e-6f, "fresh VST3 instance: silent before PLAY");
+        check (held > 1.0e-3f, "fresh VST3 instance: the editor's PLAY toggle sounds with an empty MIDI buffer");
+        check (released < 1.0e-4f, "fresh VST3 instance: releasing PLAY lets the note end");
+    }
+
     // "00 Init" is a full reset (2026-10-01). Before, it applied only chain.mix and bypass,
     // so everything else stayed wherever the previous sound left it.
     auto setRealValue = [] (broken::BrokenProcessor& p, const char* id, float v)

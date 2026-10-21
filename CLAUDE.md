@@ -156,3 +156,11 @@ that channel's output regardless of what the other channel is doing. Verify with
 Architecture, class contracts, Chain/Voice/Tape integration, CMake, and gate reviews stay
 top-tier. Sonnet subagents implement well-specified DSP classes/tests, analyzer
 extensions, and GUI from PANEL.md.
+
+## Verification tiers
+
+Policy: `~/Projects/_policy/verification-tiers.md`. Commands run from `plugin/`.
+- Scoped: `cmake --build build-check --target <program> && ctest --test-dir build-check -R '<test name>' --output-on-failure` (the program and test names: `ctest --test-dir build-check -N`)
+- Fast (every commit): `tools/check.sh`. It builds the CTest programs in `build-check/` (Release, nothing installed; Universal, because CMakeLists.txt forces both architectures over the arm64 the script asks for; the program list comes from `ctest -N`, so a new test needs no edit there) and runs CTest. Measured 2026-10-20: about 37 s after a source edit, 45 s after a core-header edit. It runs before Claude's `git commit` (zq-commit-gate). This project is git only, so there is no Diversion hook. `../tools/check.sh` is the git-root entry point. Its first run builds from scratch (about 6 minutes), so run it once by hand after a fresh clone or after deleting `build-check/`.
+- Full (once per done claim): the "Definition of verify" list above, after the last edit, plus `../../tools/verify-bundle.sh --auval --expect-type aumu build/Broken_artefacts/Release` and `--expect-type aufx build/BrokenFX_artefacts/Release`. The play-path gate is in `broken_source_default_check` (a host note-on and the editor's PLAY toggle must both sound on a fresh instance).
+- CI: GitHub Actions (`.github/workflows/build.yml`: builds plus ctest) on every push to GitHub. Work in progress is never pushed, so the fast check is the per-commit gate.
