@@ -1,3 +1,3 @@
 #!/bin/bash
-# Git-root entry point for the zq-commit-gate plugin; the check itself lives with the code.
+# Entry point at this folder's root (the JUCE root's tools/check.sh and zq-commit-gate call it); the check itself lives with the code.
 exec "$(dirname "$0")/../plugin/tools/check.sh" "$@"

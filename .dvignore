@@ -1,0 +1,7 @@
+# Diversion rules for Broken (2026-10-21, when this folder joined the JUCE Diversion repo).
+# .gitignore keeps the internal design docs off the public git mirror; Diversion keeps them.
+!docs/RESEARCH.md
+!docs/DESIGN.md
+!docs/DSP-NOTES.md
+!docs/builds/
+!docs/builds/**
