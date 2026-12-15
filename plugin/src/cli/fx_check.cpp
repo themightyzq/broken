@@ -44,6 +44,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "plugin/PluginProcessor.h"
 #include "plugin/PresetManager.h"
+#include "qa_dec04_checks.h"
 #if JUCE_MAC
  #include <CoreFoundation/CoreFoundation.h>
 #endif
@@ -944,13 +945,14 @@ int main()
         check (std::abs (rs->convertFrom0to1 (rs->getValue()) - 0.3f) < 1.0e-4f,
                "(p) 00 Init leaves the sample region alone");
 
-        // other presets keep their layered semantics: an id they do not list is untouched
+        // every preset now lands on top of Init (AT-141, 2026-12-04): an id it does not list
+        // returns to its default instead of keeping the previous sound's value
         setParam (proc, "osc.h05", 77.0f);
         const int idx1 = proc.presets.indexOf ("01-ringing-drive");
         const bool ok1 = idx1 >= 0 && proc.presets.load (idx1, err);
         auto* h5 = proc.apvts.getParameter ("osc.h05");
-        check (ok1 && std::abs (h5->convertFrom0to1 (h5->getValue()) - 77.0f) < 1.0e-3f,
-               "(p) a normal preset still applies only the ids it lists");
+        check (ok1 && std::abs (h5->getValue() - h5->getDefaultValue()) < 1.0e-6f,
+               "(p) a normal preset resets the ids it does not list (AT-141)");
     }
 
     // ---- (q) the Table mod table is built off the audio thread -------------------------
@@ -1126,6 +1128,9 @@ int main()
        #endif
         juce::ignoreUnused (home, appData);
     }
+
+    // the 2026-12-04 QA pass (AT-123 to AT-129, AT-139 to AT-141), effect build
+    qa1204::runAll ([] (bool ok, const juce::String& what) { check (ok, what); });
 
     std::cout << "broken_fx_check: " << failures << " failures\n";
     return failures == 0 ? 0 : 1;

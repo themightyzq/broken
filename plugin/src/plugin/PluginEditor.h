@@ -14,10 +14,12 @@
 #include "ui/PresetBar.h"
 #include "ui/MangleView.h"
 #include "ui/EditView.h"
+#include "ui/ReadoutParse.h"
 
 namespace broken
 {
-class BrokenEditor : public juce::AudioProcessorEditor
+class BrokenEditor : public juce::AudioProcessorEditor,
+                     private juce::ComponentListener
 {
 public:
     explicit BrokenEditor (BrokenProcessor&);
@@ -71,6 +73,46 @@ public:
         return juce::roundToInt (designW * s);
     }
 
+    static constexpr int logoH = 37;
+
+    static const char* productName() noexcept
+    {
+#if BROKEN_FX
+        return "Broken FX";
+#else
+        return "Broken";
+#endif
+    }
+    // The product's key in the Hub's version file (ZQSFX_AudioTools/installer/products.txt).
+    static const char* updateProductId() noexcept
+    {
+#if BROKEN_FX
+        return "brokenfx";
+#else
+        return "broken";
+#endif
+    }
+
+    // What the House About box shows; public so the snapshot tool's --house-audit can check it.
+    zqsfx::ui::AboutInfo makeAboutInfo();
+    void showAboutBox();
+    // The About box covers the whole window, but a screen reader could still reach and turn
+    // the knobs under it (AT-128). While one is a child of the editor, the panel beneath is
+    // taken out of the accessibility tree; it comes back when the box closes. JUCE only calls
+    // childrenChanged for a removal while the window is on screen, so the editor also listens
+    // to the box itself and hears it leave in any case (componentParentHierarchyChanged).
+    void childrenChanged() override;
+    bool isPanelAccessible() const noexcept { return content.isAccessible(); }
+private:
+    void componentParentHierarchyChanged (juce::Component&) override;
+    void updatePanelAccessibility();
+    // Set first thing in the destructor: while the members are destroyed, JUCE still calls
+    // childrenChanged on a window that is on screen, which must not re-attach the listener.
+    bool tearingDown = false;
+public:
+    zqsfx::ui::LogoMark& getLogo() noexcept { return logo; }
+    zqsfx::ui::UpdateNotice* getUpdateNotice() noexcept { return updateNotice.get(); }
+
 private:
     // Holds the whole panel at the design size; the transform on THIS is what scales.
     struct Content : juce::Component
@@ -104,28 +146,20 @@ private:
         {
             if (onClick && e.mouseWasClicked()) onClick();
         }
-        std::function<void()> onClick; // opens the About overlay (v0.34)
+        std::function<void()> onClick; // opens the House About box (was the v0.34 overlay)
     };
     Logo title;
 
-    // About overlay (v0.34): version, licence, credits. Click/Escape dismisses.
-    struct AboutOverlay : juce::Component
-    {
-        AboutOverlay() { setWantsKeyboardFocus (true); }
-        void paint (juce::Graphics&) override;
-        void mouseUp (const juce::MouseEvent&) override { setVisible (false); }
-        bool keyPressed (const juce::KeyPress& k) override
-        {
-            if (k == juce::KeyPress::escapeKey) { setVisible (false); return true; }
-            return false;
-        }
-        void visibilityChanged() override { if (isVisible()) grabKeyboardFocus(); }
-    };
-    AboutOverlay about;
     ui::PresetBar presetBar;
 
     ui::MangleView mangleView;
     ui::EditView editView;
+
+    // The ZQ SFX mark, far right of the header (House header: name left, preset bar centre,
+    // mark right; style guide section 5). It opens the House About box and carries the
+    // Update notice's "!" badge. 37 design px tall: 24 px on screen at the 0.65x size floor.
+    zqsfx::ui::LogoMark logo { productName() };
+    std::unique_ptr<zqsfx::ui::UpdateNotice> updateNotice; // after logo: destroyed first
 
     juce::ComponentBoundsConstrainer constrainer;
 

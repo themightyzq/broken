@@ -36,7 +36,8 @@
 Load the plugin: it opens in SAMPLE mode with nothing loaded, so the display reads "DROP
 SAMPLE or CLICK." Either drop a WAV on it, or switch SOURCE to OSC or NOISE if you don't
 have one handy. Press PLAY — no MIDI keyboard needed, it latches a note at C3 and leaves
-both hands free for the knobs. Turn DRIVE.
+both hands free for the knobs. Turn DRIVE. A file Broken cannot read is not loaded: the display
+says why ("CAN'T LOAD <file>: <reason>") for 8 seconds and the sample you had stays.
 
 > Quicker still: the preset bar's **01 start here** (saw through the shaper and resonator)
 > and **02 start here noise** (pitched noise, crushed and echoed) both sound with nothing
@@ -108,7 +109,7 @@ source, pick a curve, turn a big knob. Layout left→right mirrors signal flow.
 | REC | button (latch) | — | off | Records the output (max 60 s) into the tape. |
 | FLIP | button | — | — | Makes the recording the new source. Mangle it again. Generations. |
 | SAVE | button | — | — | Saves the LATEST take as a 24-bit WAV — no FLIP needed (v0.33). Dimmed while the tape is empty. |
-| TAKE display | LCD + drag source | — | — | Shows the latest take's length. Drag it into a DAW/Finder to export the take as a WAV (v0.33). |
+| TAKE display | LCD + drag source | — | — | Shows the latest take's length. Drag it into a DAW/Finder to export the take as a WAV (v0.33). The WAV is written to ~/Music/ZQ SFX/Broken Takes (Broken FX: Broken FX Takes), which nothing empties, so a DAW that links to it still finds it later; if that folder cannot be made, the system temporary folder as before. |
 | TAPE light | indicator | — | — | Lit when TAPE is the active source. |
 
 ### Output block
@@ -157,13 +158,35 @@ toggles (filter floor, pitch range), per-module hard-bypass buttons, waveshaper 
 
 ## Preset bar (header, v0.13)
 
+> **Typing values (v0.39, House):** right-click any knob for "Type a value…" and "Reset to
+> default", or press Return on a focused knob. Text is read in the units the knob shows: a knob
+> showing "%" of a 0..1 parameter takes "50" or "50 %" as half (so "0.5" now means 0.5 %); a knob
+> showing kHz takes "19.6", "19.6 kHz" or "12000 Hz"; "2k" means 2000 anywhere; "1e3" works.
+> A decimal comma reads as a point ("12,5 %" is 12.5 %, "22,05 kHz" is 22.05 kHz; so "1,000"
+> means 1.0, not a thousand). Text with no number, and "nan" or "inf", changes nothing; so does
+> the same text typed through a host's own value box. (`ui/ReadoutParse.h`, `Params.h`.)
+>
+> **Resting displays (v0.39, House):** the output meter and both tuners stop updating when the
+> window is hidden or after 2 s below -80 dBFS, and wake at the first loud block. The meter shows
+> an empty well while resting; the tuners show the dim ZQ SFX mark. The meter holds the loudest
+> peak the plugin made since it last looked, shows it at once on waking (so a short one-shot during
+> the 250 ms the meter takes to notice still shows at its true level), never shows a peak from
+> before the window opened or from more than a quarter-second before it was shown again, and
+> falls at 20 dB/s (was: a x0.8-per-block decay, faster and dependent on the host's block size).
+> The waveform display and the curve, harmonic and oscillator editors show settings, so they keep
+> drawing in silence and stop only while hidden; the sample editor's playhead rests in silence.
+>
+> **Header layout (v0.39, the House header):** wordmark left, preset bar centred, ZQ SFX mark
+> right (37 design px tall, so it stays at least 24 px on screen at the 0.65x size floor).
+
 | Control | Type | Info text |
 |---|---|---|
 | `<` / `>` | buttons | Step to the previous / next preset. |
 | PRESET | selector | Factory presets are built into the plugin; your own saved ones appear under USER. A `*` means you've changed something since loading. |
-| SAVE | button | Saves the current sound to your own preset (macOS ~/Library/Audio/Presets/ZQ SFX/Broken, Windows %APPDATA%/ZQ SFX/Broken, Linux ~/.config/ZQ SFX/Broken; Broken FX uses a "Broken FX" folder). |
+| SAVE | button | Saves the current sound to your own preset (macOS ~/Library/Audio/Presets/ZQ SFX/Broken, Windows %APPDATA%/ZQ SFX/Broken, Linux ~/.config/ZQ SFX/Broken; Broken FX uses a "Broken FX" folder). It offers a name no USER preset has yet: "my sound" with no preset loaded, else the loaded preset's name counted up ("my sound 2", "my sound 3"; a factory preset's name with a 2), and asks before replacing a USER preset of the same name (Replace / Cancel). After saving, the box shows your USER preset even if a factory one has the same name. |
 | `...` | button | Preset actions menu (v0.34): reveal folder in Finder; overwrite / rename / delete the selected USER preset (factory rows are disabled; delete moves to Trash). |
 | BROKEN logo | clickable | About overlay (v0.34): version, GPLv3 + source note, knob/font credits, non-affiliation. Click or Escape closes. |
+| ZQ SFX mark | button, far right of the header | The House About box (v0.39, zqsfx_ui `AboutBox`, replaces the v0.34 overlay): version, the delay the plugin reports (Broken FX: 2399 samples at 48 kHz; Broken: none), credits (knobs, fonts), licence and source link, the Update notice panel. The BROKEN wordmark opens the same box. Escape, Close or a click outside closes it. A "!" badge on the mark means a newer version is out (checked at most once a day; never downloads anything). Tooltip: "About Broken" / "About Broken FX". |
 | RND | button | Rolls the dice: randomizes the sound (v0.32). Leaves alone: your sample, source mode, output level, the tape transport, and hand-drawn curves. Feedback and drive are capped so it can never scream or damage anything; filter and attack are floored so it can never land on silence. |
 | UNDO | button | Restores the exact state from before the last RND. Enabled only after a roll. |
 
@@ -236,6 +259,12 @@ toggles (filter floor, pitch range), per-module hard-bypass buttons, waveshaper 
 > with their material has the two tuners and the RES/MOD/STRETCH knobs to move it there.
 > (Decided 2026-08-28.)
 
+> **Every preset loads on top of Init** (2026-12-05, AT-141): a control the preset file does not
+> list goes back to its default, so a preset sounds the same whichever preset you came from
+> (before, it kept whatever the last preset had set). Never changed by a preset, even one that
+> lists them: PLAY's latch, TAPE record and flip, and bypass, which are what you are doing, not
+> part of the sound.
+>
 > **A preset is a sound design, not a sample.** Loading one never touches your loaded
 > sample or its file path, and the factory presets leave your region markers alone —
 > so you can audition every preset against the same chunk of a field recording.

@@ -1,7 +1,11 @@
 #pragma once
-// 10px-wide vertical output peak meter. Polls processor.outPeak (atomic, linear) at 30 Hz.
+// 10px-wide vertical output peak meter. Takes the processor's held output peak (the loudest
+// since the last read) at 30 Hz and falls at the House rate (20 dB/s, measured in real time),
+// and rests (stops polling, empty well) when hidden or silent (House resting displays). On
+// waking it reads the held peak at once, so a short burst during the rest still shows.
 // Range -60..+6 dB, accent-coloured above -6 dB.
 
+#include <utility>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "Theme.h"
 #include "../PluginProcessor.h"
@@ -14,6 +18,7 @@ public:
     explicit PeakMeter (BrokenProcessor& proc) : processor (proc)
     {
         setTooltip ("Output level.");
+        processor.takeOutputPeak(); // whatever played while no window was open is not news
         startTimerHz (30);
     }
 
@@ -76,7 +81,22 @@ public:
 private:
     void timerCallback() override
     {
-        float peak = processor.outPeak.load();
+        if (rest.isResting())
+        {
+            // Resting: drain the held peak 4 times a second without drawing, keeping only the
+            // latest quarter-second's. Waking then shows what played in the last 250 ms (the
+            // RestClock's lag), never a peak from minutes ago while the window was hidden.
+            recentWhileResting = processor.takeOutputPeak();
+            return;
+        }
+        const float taken = std::max (processor.takeOutputPeak(), std::exchange (recentWhileResting, 0.0f));
+        const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        float fallen = lastPeak;
+        if (lastTime > 0.0 && lastPeak > 0.0f)
+            fallen = lastPeak * juce::Decibels::decibelsToGain (-zqsfx::ui::PeakMeter::houseFallDbPerSecond
+                                                                * (float) (now - lastTime));
+        lastTime = now;
+        const float peak = std::max (taken, fallen);
         if (! juce::approximatelyEqual (peak, lastPeak))
         {
             lastPeak = peak;
@@ -86,5 +106,42 @@ private:
 
     BrokenProcessor& processor;
     float lastPeak = 0.0f;
+    double lastTime = 0.0;
+    float recentWhileResting = 0.0f; // the last quarter-second's held peak, while resting
+
+public:
+    float getShownPeak() const noexcept { return lastPeak; } // linear, what the well shows (tests)
+private:
+
+public:
+    // House resting display (zqsfx_ui RestClock): a display of live sound: after 2 s below -80 dBFS, or
+    // while hidden, it stops drawing (a 4 Hz drain of the held peak only) and shows an empty well.
+    bool isResting() const noexcept { return rest.isResting(); }
+   #if ZQSFX_UI_TESTING
+    zqsfx::ui::RestClock& restClockForTesting() noexcept { return rest; }
+    bool isPollingForTesting() const noexcept { return isTimerRunning(); }
+    void tickForTesting() { timerCallback(); } // one tick of its own timer (the drain while resting)
+   #endif
+
+private:
+    void onRestChanged (bool resting)
+    {
+        if (resting)
+        {
+            startTimerHz (4); // drain only (see timerCallback); no drawing
+            processor.takeOutputPeak(); // what played before resting is already shown
+            recentWhileResting = 0.0f;
+            lastPeak = 0.0f; // an empty well: a meter is too thin for the resting mark
+            repaint();
+        }
+        else
+        {
+            lastTime = 0.0;
+            timerCallback(); // show what played in the last 250 ms of the rest at once
+            startTimerHz (30);
+        }
+    }
+
+    zqsfx::ui::RestClock rest { *this, &processor.activity, [this] (bool r) { onRestChanged (r); } }; // last: its callback touches the members above
 };
 } // namespace broken::ui

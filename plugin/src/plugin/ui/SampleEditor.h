@@ -1140,7 +1140,8 @@ private:
             triggerPyramidBuild();
 
         updateReadouts();
-        waveArea->repaint(); // playhead moves continuously during playback
+        if (! rest.isResting())
+            waveArea->repaint(); // playhead moves continuously during playback
 
         // STYLE and XFADE only matter while looping; REV is never greyed (works on
         // one-shots too). Piggybacks on this same 30 Hz timer per the existing pattern.
@@ -1171,6 +1172,27 @@ private:
     std::unique_ptr<Knob> xfadeKnob;
     std::unique_ptr<WaveArea> waveArea;
     std::unique_ptr<Minimap> minimap;
+
+public:
+    // House resting display (zqsfx_ui RestClock): its playhead is live sound; the waveform is the user's
+    // sample. Resting (silent 2 s, or hidden) stops only the continuous playhead repaint; the
+    // sample, the selection and the readouts keep updating.
+    bool isResting() const noexcept { return rest.isResting(); }
+   #if ZQSFX_UI_TESTING
+    zqsfx::ui::RestClock& restClockForTesting() noexcept { return rest; }
+    bool isPollingForTesting() const noexcept { return isTimerRunning(); }
+   #endif
+
+private:
+    void onRestChanged (bool resting)
+    {
+        juce::ignoreUnused (resting);
+        if (waveArea != nullptr)
+            waveArea->repaint(); // one frame so the playhead shows its resting position
+    }
+
+    zqsfx::ui::RestClock rest { *this, &processor.activity, [this] (bool r) { onRestChanged (r); } }; // last: its callback touches the members above
+
 };
 
 // The editor used to cover the entire panel, which hid the very knobs you reach for

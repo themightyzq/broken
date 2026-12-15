@@ -297,7 +297,8 @@ public:
         saveButton.setTitle ("SAVE TAPE WAV");
         takeReadout.proc = &processor;
         takeReadout.setTooltip ("The latest take. Drag it straight into your DAW or "
-                                "Finder \xe2\x80\x94 it rides out as a 24-bit WAV.");
+                                "Finder \xe2\x80\x94 it rides out as a 24-bit WAV, kept in "
+                                "Music/ZQ SFX/" + presetfolder::productFolderName() + " Takes.");
         tapeBlock.addAndMakeVisible (takeReadout);
 
         tapeLight.setTooltip ("Lit when TAPE is the active source.");
@@ -957,10 +958,9 @@ private:
         {
             if (dragging || proc == nullptr || proc->getLatestTakeLength() == 0) return;
             if (e.getDistanceFromDragStart() < 8) return; // don't fire on a twitchy click
-            auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
-                           .getChildFile ("Broken Takes");
-            dir.createDirectory();
-            auto file = dir.getNonexistentChildFile ("broken-take", ".wav");
+            // a folder macOS never empties, so a DAW that links to the dropped file (rather
+            // than copying it) still finds it next week (AT-129; was the temporary folder)
+            auto file = BrokenProcessor::takesDirectory().getNonexistentChildFile ("broken-take", ".wav");
             juce::String err;
             if (! proc->saveTapeToFile (file, err)) return;
             dragging = true;

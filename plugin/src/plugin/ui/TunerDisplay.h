@@ -42,6 +42,12 @@ public:
         g.setFont (BrokenLookAndFeel::floored (this, juce::Font (juce::FontOptions (9.0f, juce::Font::bold))));
         g.drawText (caption, area.removeFromTop (10), juce::Justification::centredLeft);
 
+        if (rest.isResting())
+        {
+            zqsfx::ui::drawRestingMark (g, area.toFloat());
+            return;
+        }
+
         auto row = area.removeFromTop (16);
         auto noteArea = row.removeFromLeft (46);
         auto hzFont = lnf != nullptr ? lnf->lcdFont (this, 12.0f) : juce::Font (juce::FontOptions (10.0f));
@@ -118,5 +124,29 @@ private:
     juce::String caption;
     float hz = 0.0f, cents = 0.0f, clarity = 0.0f;
     int note = 69;
+
+public:
+    // House resting display (zqsfx_ui RestClock): a display of live sound: after 2 s below -80 dBFS, or
+    // while hidden, it stops detecting pitch and shows the dim ZQ SFX mark.
+    bool isResting() const noexcept { return rest.isResting(); }
+   #if ZQSFX_UI_TESTING
+    zqsfx::ui::RestClock& restClockForTesting() noexcept { return rest; }
+    bool isPollingForTesting() const noexcept { return isTimerRunning(); }
+   #endif
+
+private:
+    void onRestChanged (bool resting)
+    {
+        if (resting)
+        {
+            stopTimer();      // no pitch detection on the message thread while nothing plays
+            clarity = 0.0f;
+        }
+        else
+            startTimerHz (20);
+        repaint();
+    }
+
+    zqsfx::ui::RestClock rest { *this, &processor.activity, [this] (bool r) { onRestChanged (r); } }; // last: its callback touches the members above
 };
 } // namespace broken::ui

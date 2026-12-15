@@ -48,6 +48,15 @@ public:
         BrokenLookAndFeel::drawScreen (g, b.toFloat());
         if (dragHover) { g.setColour (colour::lcdText); g.drawRect (b, 1); }
 
+        if (loadError.isNotEmpty())
+        {
+            // the failed load, in every mode, until it times out (the old sample keeps playing)
+            g.setColour (colour::lcdText);
+            g.setFont (lnf != nullptr ? lnf->lcdFont (this, 14.0f) : juce::Font (juce::FontOptions (12.0f)));
+            g.drawFittedText (loadError, b.reduced (6), juce::Justification::centred, 3, 1.0f);
+            return;
+        }
+
         // OSC has no sample: draw the cycle you are actually hearing. Without this the
         // display showed the loaded sample in every mode, so in Osc mode you looked at
         // one thing and heard another (docs/PANEL.md).
@@ -158,9 +167,7 @@ public:
             juce::File file (f);
             if (isAudioFile (file))
             {
-                juce::String err;
-                processor.loadSampleFile (file, err);
-                repaint();
+                loadFile (file);
                 break;
             }
         }
@@ -195,11 +202,7 @@ public:
             if (safeThis == nullptr) return;
             auto file = fc.getResult();
             if (file.existsAsFile())
-            {
-                juce::String err;
-                safeThis->processor.loadSampleFile (file, err);
-                safeThis->repaint();
-            }
+                safeThis->loadFile (file);
         });
     }
 
@@ -207,6 +210,24 @@ public:
     {
         if (onOpenEditor) onOpenEditor();
     }
+
+    // The one way a dropped or chosen file is loaded. A file Broken cannot read leaves the
+    // loaded sample as it was and says why on this screen for loadErrorMs (AT-126: through
+    // v0.39.0 the error was thrown away, so a failed drop looked like a missed drop).
+    // Message thread. Public so the snapshot tool's --house-audit can drive it.
+    bool loadFile (const juce::File& file)
+    {
+        juce::String err;
+        const bool ok = processor.loadSampleFile (file, err);
+        loadError = ok ? juce::String()
+                       : "CAN'T LOAD " + file.getFileName() + ": " + err.toUpperCase();
+        loadErrorUntil = ok ? 0u : juce::Time::getMillisecondCounter() + loadErrorMs;
+        setTitle (loadError); // a screen reader hears it too
+        repaint();
+        return ok;
+    }
+    const juce::String& getLoadError() const noexcept { return loadError; }
+    static constexpr juce::uint32 loadErrorMs = 8000;
 
 private:
     static bool isAudioFile (const juce::File& f)
@@ -297,6 +318,13 @@ private:
         auto name = processor.getDisplayName();
         if (name != lastName) { lastName = name; changed = true; }
 
+        if (loadError.isNotEmpty() && juce::Time::getMillisecondCounter() >= loadErrorUntil)
+        {
+            loadError.clear();
+            setTitle ({});
+            changed = true;
+        }
+
         if (auto* rsParam = processor.apvts.getRawParameterValue ("sample.regstart"))
         {
             float v = rsParam->load();
@@ -360,6 +388,33 @@ private:
     float regStart = 0.0f;
     float regEnd = 1.0f;
     juce::String lastName;
+    juce::String loadError;          // AT-126: why the last drop or pick did not load
+    juce::uint32 loadErrorUntil = 0; // Time::getMillisecondCounter() at which it goes away
     juce::String emptyStateText { "DROP SAMPLE or CLICK" };
+
+public:
+    // House resting display (zqsfx_ui RestClock): it draws the loaded sample, the region and the cycle
+    // window, which must stay visible (and follow the knobs) in silence, so it rests only while
+    // hidden. Call (AT-30): not a live-sound display despite the name; it has no playhead.
+    bool isResting() const noexcept { return rest.isResting(); }
+   #if ZQSFX_UI_TESTING
+    zqsfx::ui::RestClock& restClockForTesting() noexcept { return rest; }
+    bool isPollingForTesting() const noexcept { return isTimerRunning(); }
+   #endif
+
+private:
+    void onRestChanged (bool resting)
+    {
+        if (resting)
+            stopTimer();
+        else
+        {
+            timerCallback(); // catch up on anything changed while resting
+            startTimerHz (10);
+        }
+    }
+
+    zqsfx::ui::RestClock rest { *this, nullptr, [this] (bool r) { onRestChanged (r); } }; // last: its callback touches the members above
+
 };
 } // namespace broken::ui

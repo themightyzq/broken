@@ -1,6 +1,7 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include <juce_audio_formats/juce_audio_formats.h>
+#include <map>
 #include <set>
 #include "dsp/PitchDetector.h"
 
@@ -125,20 +126,15 @@ BrokenProcessor::~BrokenProcessor()
     liveness->alive = false;
 }
 
-void BrokenProcessor::applyContextDefaults()
+std::vector<std::pair<juce::String, float>> BrokenProcessor::contextDefaults() const
 {
     // wrapperType_Undefined (broken_cli, the gate tools, unit tests) is deliberately left
     // alone: every gate baseline assumes the declared Params.h defaults (Sample, 25/25).
-    auto setReal = [this] (const char* id, float value)
-    {
-        if (auto* prm = apvts.getParameter (id))
-            prm->setValueNotifyingHost (prm->convertTo0to1 (value));
-    };
 #if BROKEN_FX
     // Broken FX is the effect: in a DAW it opens listening to the track (Input). Standalone
     // keeps the declared default (also Input; gatherParams forces Input in this build anyway).
     if (wrapperType == wrapperType_VST3 || wrapperType == wrapperType_AudioUnit)
-        setReal ("source.mode", (float) dsp::SourceEngine::Input);
+        return { { "source.mode", (float) dsp::SourceEngine::Input } };
 #else
     // Broken is the instrument: hosts do not feed audio to instrument tracks, and the
     // declared Sample default is silent until a file is loaded, so a fresh VST3/AU/Standalone
@@ -147,12 +143,59 @@ void BrokenProcessor::applyContextDefaults()
     // SourceEngine::nextNoise is white (the 25/25 declared defaults are a near-pure sine).
     if (wrapperType == wrapperType_VST3 || wrapperType == wrapperType_AudioUnit
         || wrapperType == wrapperType_Standalone)
-    {
-        setReal ("source.mode",  (float) dsp::SourceEngine::Noise);
-        setReal ("noise.amp",    100.0f);
-        setReal ("noise.phase",  100.0f);
-    }
+        return { { "source.mode", (float) dsp::SourceEngine::Noise },
+                 { "noise.amp",   100.0f },
+                 { "noise.phase", 100.0f } };
 #endif
+    return {};
+}
+
+void BrokenProcessor::applyContextDefaults()
+{
+    for (const auto& [id, value] : contextDefaults())
+        if (auto* prm = apvts.getParameter (id))
+            prm->setValueNotifyingHost (prm->convertTo0to1 (value));
+}
+
+void BrokenProcessor::replaceNonFiniteParamValues (juce::ValueTree& state) const
+{
+    // APVTS keeps each parameter as a PARAM child { id, value } in real units. replaceState
+    // hands `value` to the parameter as is; NormalisableRange::convertTo0to1 clamps inf but
+    // not NaN, so one "nan" in a session made every output sample NaN (AT-124). A damaged
+    // value becomes what a fresh instance in this host has: the wrapper's context default
+    // (the instrument opens on Noise in a DAW) over the declared one.
+    const auto context = contextDefaults();
+    for (auto child : state)
+    {
+        if (! child.hasType ("PARAM") || ! child.hasProperty ("value"))
+            continue;
+        const float v = (float) (double) child.getProperty ("value");
+        if (std::isfinite (v))
+            continue;
+        const auto id = child.getProperty ("id").toString();
+        if (auto* prm = apvts.getParameter (id))
+        {
+            float real = prm->convertFrom0to1 (prm->getDefaultValue());
+            for (const auto& [cid, cv] : context)
+                if (cid == id) real = cv;
+            child.setProperty ("value", real, nullptr);
+        }
+    }
+}
+
+void BrokenProcessor::resetSoundingState() noexcept
+{
+    engine.reset();
+#if BROKEN_FX
+    engineR.reset();
+    // the bypass delay holds the last 50 ms of input: it would replay after the stop
+    std::fill (bypassLineL.begin(), bypassLineL.end(), 0.0f);
+    std::fill (bypassLineR.begin(), bypassLineR.end(), 0.0f);
+#endif
+    pitchBendNorm = 0.0f;
+    // a latched PLAY is the user's own hold on the panel, not a MIDI note: it sounds again
+    // from this block (the latch check below pushes its note-on afresh)
+    playHeld = false;
 }
 
 void BrokenProcessor::timerCallback()
@@ -392,6 +435,11 @@ void BrokenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         return;
     }
 
+    // the input as received, for the resting-display activity flag (noted at both exits below)
+    float inPeak = 0.0f;
+    for (int ch = 0; ch < getTotalNumInputChannels(); ++ch)
+        inPeak = std::max (inPeak, buffer.getMagnitude (ch, 0, n));
+
     // lock-free hand-offs from the message thread (no allocation, no locks): a newly
     // loaded sample (loadSampleFile) and the newest Table-mod table (syncModTable). Both
     // run before applyParams, which pushes the engines' pointers to their voices.
@@ -403,6 +451,10 @@ void BrokenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         engineR.setModTable (table);
 #endif
     }
+
+    // the host's reset() since the last block (AT-139/140): silence before anything plays
+    if (resetPending.exchange (false, std::memory_order_acq_rel))
+        resetSoundingState();
 
     // `events` is reserve()'d once in prepareToPlay (maxNoteEventsPerBlock) and must never
     // grow past that here -- growth would allocate on the audio thread. A block with more
@@ -431,6 +483,18 @@ void BrokenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
             pushEvent ({ meta.samplePosition, false, msg.getNoteNumber(), 0.0f });
         else if (msg.isPitchWheel())
             pitchBendNorm = ((float) msg.getPitchWheelValue() - 8192.0f) / 8192.0f;
+        else if (msg.isAllNotesOff() || msg.isAllSoundOff())
+        {
+            // a DAW's panic and transport stop (AT-139): at its own sample position, so a
+            // note-on later in the same block still sounds. A latched PLAY is the user's own
+            // hold on the panel, not a MIDI note: it sounds again straight after.
+            pushEvent ({ meta.samplePosition, false, 0, 0.0f,
+                         msg.isAllSoundOff() ? dsp::NoteEvent::AllSoundOff : dsp::NoteEvent::AllNotesOff });
+            if (playHeld)
+                pushEvent ({ meta.samplePosition, true, dsp::SourceEngine::rootNote, 1.0f });
+        }
+        else if (msg.isResetAllControllers())
+            pitchBendNorm = 0.0f;
     }
 
     {
@@ -472,7 +536,8 @@ void BrokenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         float pk = 0.0f;
         for (int ch = 0; ch < juce::jmin (inChans, outChans); ++ch)
             pk = std::max (pk, buffer.getMagnitude (ch, 0, n));
-        outPeak.store (std::max (pk, outPeak.load() * 0.8f));
+        noteOutputPeak (pk);
+        activity.notePeak (std::max (inPeak, pk));
         return;
     }
     // NOTE: events was cleared and filled from MIDI above, before applyParams. Do not
@@ -507,7 +572,7 @@ void BrokenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         chunkEvents.clear(); // capacity reserved to maxNoteEventsPerBlock; never reallocates
         for (const auto& e : events)
             if (e.samplePos >= offset && e.samplePos < offset + chunkLen)
-                chunkEvents.push_back ({ e.samplePos - offset, e.on, e.note, e.velocity });
+                chunkEvents.push_back ({ e.samplePos - offset, e.on, e.note, e.velocity, e.kind });
 
 #if BROKEN_FX
         // True stereo: channel 0 feeds the L engine, channel 1 feeds the R engine (or a
@@ -628,7 +693,8 @@ void BrokenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
 #endif
     }
 
-    outPeak.store (std::max (peak, outPeak.load() * 0.8f)); // crude ballistic decay for the meter
+    noteOutputPeak (peak); // the meter takes the loudest since its last read and does its own fall
+    activity.notePeak (std::max (inPeak, peak));
 }
 
 juce::AudioProcessorEditor* BrokenProcessor::createEditor()
@@ -661,7 +727,9 @@ void BrokenProcessor::restoreFromXml (juce::XmlElement& xml)
 
     if (xml.hasTagName (apvts.state.getType()))
     {
-            apvts.replaceState (juce::ValueTree::fromXml (xml));
+            auto state = juce::ValueTree::fromXml (xml);
+            replaceNonFiniteParamValues (state);
+            apvts.replaceState (state);
 
             // region params are meaningless without their file: reload the persisted
             // path (path-only by design — field recordings are never embedded).
@@ -715,34 +783,52 @@ bool BrokenProcessor::loadSnapshotJson (const juce::var& parsed, juce::String& e
         if (apvts.getParameter (kv.name.toString()) == nullptr)
         { errorOut = "unknown parameter id: " + kv.name.toString(); return false; }
 
-    // "reset": true (the 00 Init presets): every parameter back to its declared Params.h
-    // default first, then the wrapper's context default, then the listed ids below. Every
-    // other preset applies only the ids it lists (a sound design layered on the current
-    // state). The sample region markers are exempt: like the sample itself they belong to
-    // the loaded file, and no factory preset may move them (broken_cli --preset-check).
-    if ((bool) obj->getProperty ("reset"))
-    {
-        for (auto* param : getParameters())
-            if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (param))
-            {
-                if (rp->paramID == "sample.regstart" || rp->paramID == "sample.regend")
-                    continue;
-                rp->setValueNotifyingHost (rp->getDefaultValue());
-            }
-        applyContextDefaults();
-    }
+    // Every preset lands on top of Init (AT-141). Through v0.39.0 only the 00 Init files
+    // ("reset": true) did; every other preset applied just the ids it listed, so 01 Start Here
+    // reached through 10 Death Vocal kept Mod Amount at 0.9 instead of 0. Now each parameter
+    // ends at: the listed value, else the context default (contextDefaults), else the declared
+    // Params.h default. Kept as they are unless listed: the sample region markers (they belong
+    // to the loaded file; no factory preset may move them, broken_cli --preset-check).
+    // Always kept, even when listed: the performance latches. Call (2026-12-05): they are what
+    // the player is doing, not part of the sound; 01/02 Start Here list "play.hold": 0 and 32
+    // factory presets list "bypass": 0, so honouring them would stop a latched PLAY, end a
+    // TAPE take or un-bypass the effect on every preset step.
+    // Each parameter is set once, straight to its final value, so the audio thread never
+    // renders a block of defaults in between, and an unchanged one is not touched at all.
+    static const juce::StringArray alwaysKept { "play.hold", "tape.rec", "tape.flip", "bypass" };
+    static const juce::StringArray keptUnlessListed { "sample.regstart", "sample.regend" };
+    std::map<juce::String, float> context;
+    for (const auto& [id, value] : contextDefaults())
+        context[id] = value;
 
-    for (const auto& kv : paramsObj->getProperties())
+    for (auto* param : getParameters())
     {
-        const auto id = kv.name.toString();
-        auto* param = apvts.getParameter (id);
-        if (param == nullptr) { errorOut = "unknown parameter id: " + id; return false; }
-        // snapshot values are real-world units; convert through the parameter's own
-        // range, CLAMPED — convertTo0to1 doesn't clamp, so an out-of-range value in a
-        // hand-edited preset would store a normalized value outside [0,1]. (v0.12)
-        const auto& range = param->getNormalisableRange();
-        const float v = juce::jlimit (range.start, range.end, (float) (double) kv.value);
-        param->setValueNotifyingHost (param->convertTo0to1 (v));
+        auto* rp = dynamic_cast<juce::RangedAudioParameter*> (param);
+        if (rp == nullptr || alwaysKept.contains (rp->paramID))
+            continue;
+        const auto& id = rp->paramID;
+        const auto& range = rp->getNormalisableRange();
+
+        float target01 = -1.0f;
+        if (paramsObj->hasProperty (id))
+        {
+            // snapshot values are real-world units; convert through the parameter's own
+            // range, CLAMPED — convertTo0to1 doesn't clamp, so an out-of-range value in a
+            // hand-edited preset would store a normalized value outside [0,1]. (v0.12)
+            // jlimit passes NaN through, so a non-finite value counts as unlisted (AT-124).
+            const float v = (float) (double) paramsObj->getProperty (id);
+            if (std::isfinite (v))
+                target01 = rp->convertTo0to1 (juce::jlimit (range.start, range.end, v));
+        }
+        if (target01 < 0.0f)
+        {
+            if (keptUnlessListed.contains (id))
+                continue;
+            const auto ctx = context.find (id);
+            target01 = ctx != context.end() ? rp->convertTo0to1 (ctx->second) : rp->getDefaultValue();
+        }
+        if (! juce::approximatelyEqual (rp->getValue(), target01))
+            rp->setValueNotifyingHost (target01);
     }
     return true;
 }
@@ -768,18 +854,57 @@ bool BrokenProcessor::loadSampleFile (const juce::File& file, juce::String& erro
     juce::AudioFormatManager fm;
     fm.registerBasicFormats();
     std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (file));
-    if (reader == nullptr) { errorOut = "cannot read " + file.getFullPathName(); return false; }
+    if (reader == nullptr) { errorOut = "not an audio file Broken can read"; return false; }
+
+    // AT-123: a header's frame count is a claim, not a fact. Through v0.39.0 it was cast to
+    // int (negative past 2^31) and allocated as claimed: an 8-bit WAV of 446 bytes whose data
+    // chunk says 0xFFFFFF00 bytes threw std::bad_alloc and took the DAW down; one claiming a
+    // billion frames froze the session open for 4 to 6 s and took 6 GB. Now, in int64 maths:
+    // an uncompressed file (WAV, AIFF) is never read for more frames than its bytes can hold
+    // (a lying header gets what the file really has), no file over maxSampleFrames is read,
+    // and the decode goes through a small fixed block, not a buffer the whole file's size.
+    const int numCh = (int) reader->numChannels;
+    if (numCh <= 0 || ! (reader->sampleRate > 0.0))
+    { errorOut = "not an audio file Broken can read"; return false; }
+    juce::int64 len = reader->lengthInSamples;
+    const auto format = reader->getFormatName();
+    if (format.containsIgnoreCase ("WAV") || format.containsIgnoreCase ("AIFF"))
+    {
+        const juce::int64 bytesPerFrame = (juce::int64) numCh * juce::jmax (1, (int) reader->bitsPerSample / 8);
+        len = juce::jmin (len, file.getSize() / bytesPerFrame);
+    }
+    if (len <= 0) { errorOut = "the file holds no audio"; return false; }
+    if (len > maxSampleFrames)
+    {
+        errorOut = "too long: " + juce::String ((double) len / reader->sampleRate / 60.0, 1)
+                 + " min (the limit is " + juce::String ((double) maxSampleFrames / reader->sampleRate / 60.0, 1)
+                 + " min at this file's rate)";
+        return false;
+    }
 
     auto slot = std::make_unique<SampleSlot>();
+    try
     {
-        const int numCh = (int) reader->numChannels;
-        const int len = (int) reader->lengthInSamples;
-        juce::AudioBuffer<float> tmp (numCh, len);
-        reader->read (&tmp, 0, len, 0, true, true);
         slot->data.assign ((size_t) len, 0.0f);
-        for (int ch = 0; ch < numCh; ++ch)
-            for (int i = 0; i < len; ++i)
-                slot->data[(size_t) i] += tmp.getReadPointer (ch)[i] / (float) numCh;
+        constexpr int blockFrames = 65536;
+        juce::AudioBuffer<float> tmp (numCh, blockFrames);
+        for (juce::int64 pos = 0; pos < len; pos += blockFrames)
+        {
+            const int n = (int) juce::jmin ((juce::int64) blockFrames, len - pos);
+            reader->read (&tmp, 0, n, pos, true, true);
+            auto* out = slot->data.data() + pos;
+            for (int ch = 0; ch < numCh; ++ch)
+            {
+                const float* in = tmp.getReadPointer (ch);
+                for (int i = 0; i < n; ++i)
+                    out[i] += in[i] / (float) numCh;
+            }
+        }
+    }
+    catch (const std::bad_alloc&)
+    {
+        errorOut = "not enough memory to load it";
+        return false;
     }
     slot->sr = reader->sampleRate;
     slot->seq = nextSampleSeq++;
@@ -916,7 +1041,7 @@ bool PresetManager::load (int index, juce::String& errorOut)
     return true;
 }
 
-bool PresetManager::saveUser (const juce::String& name, juce::String& errorOut)
+bool PresetManager::saveUser (const juce::String& name, juce::String& errorOut, bool replaceExisting)
 {
     auto dir = userDirectory();
     if (! dir.isDirectory() && ! dir.createDirectory())
@@ -926,11 +1051,13 @@ bool PresetManager::saveUser (const juce::String& name, juce::String& errorOut)
     if (safe.isEmpty()) { errorOut = "please give the preset a name"; return false; }
 
     auto f = dir.getChildFile (safe + ".json");
+    if (f.existsAsFile() && ! replaceExisting)
+    { errorOut = "a preset named \"" + safe + "\" already exists"; return false; }
     if (! f.replaceWithText (juce::JSON::toString (processor.snapshotToJson())))
     { errorOut = "cannot write " + f.getFullPathName(); return false; }
 
     rescan();
-    currentIndex = indexOf (safe);
+    currentIndex = indexOfUser (safe);
     return true;
 }
 
@@ -947,7 +1074,7 @@ bool PresetManager::renameUser (int index, const juce::String& newName, juce::St
     if (! e.file.moveFileTo (target)) { errorOut = "cannot rename " + e.file.getFileName(); return false; }
     const bool wasCurrent = currentIndex == index;
     rescan();
-    if (wasCurrent) currentIndex = indexOf (safe);
+    if (wasCurrent) currentIndex = indexOfUser (safe);
     return true;
 }
 
@@ -969,7 +1096,20 @@ bool PresetManager::overwriteUser (int index, juce::String& errorOut)
 {
     if (index < 0 || index >= (int) entries.size() || ! entries[(size_t) index].isUser)
     { errorOut = "only USER presets can be overwritten"; return false; }
-    return saveUser (entries[(size_t) index].name, errorOut); // same name = same file
+    return saveUser (entries[(size_t) index].name, errorOut, true); // same name = same file, on purpose
+}
+
+juce::File BrokenProcessor::takesDirectory (const juce::File& musicDir, const juce::File& tempDir)
+{
+    // AT-129: the temporary folder (JUCE: $TMPDIR/<host name> on macOS, under /var/folders)
+    // loses files untouched for about 3 days, so a DAW that linked to a dragged take lost it.
+    const auto durable = musicDir.getChildFile ("ZQ SFX")
+                                 .getChildFile (presetfolder::productFolderName() + " Takes");
+    if (durable.isDirectory() || durable.createDirectory().wasOk())
+        return durable;
+    auto fallback = tempDir.getChildFile ("Broken Takes");
+    fallback.createDirectory();
+    return fallback;
 }
 
 bool BrokenProcessor::saveTapeToFile (const juce::File& file, juce::String& errorOut)

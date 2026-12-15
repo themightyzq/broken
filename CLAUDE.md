@@ -3,7 +3,7 @@ Universal ZQ SFX rules (identity, real-time safety, VCS policy, signing, shared 
 # CLAUDE.md — Broken (JUCE)
 
 ## What this is
-A JUCE/C++ audio plugin (VST3 + AU + Standalone, macOS arm64); see README.md for the
+A JUCE/C++ audio plugin (VST3 + AU + Standalone, macOS Universal: arm64 + x86_64); see README.md for the
 one-line attribution. It does sample mangling via waveshaper, FM/AM/Table modulator, LP
 stack, resonator, spectral inverter, plus an in-plugin TAPE resample workflow and (v0.35)
 `src/dsp/InputVarispeed.h`, the rate-modulated delay-line read head that makes FM work on
@@ -48,13 +48,13 @@ licensed knob strips) stays in this project. The design spec of record above sti
   song names.
 - Renders: `tests/renders/<fixture>__<snapshot>__vNN.wav`, produced by `broken_cli` at
   48 kHz/24-bit (parity runs at 44.1 k).
-- Versioning: git, local only, no remote (first repository created 2026-09-21, branch
-  `main`) — see the house version-control policy. A **milestone** = a
+- Versioning: git, with a public mirror at `github.com/themightyzq/broken` (`origin`; first repository
+  created 2026-09-21, branch `main`) — see the house version-control policy. A **milestone** = a
   P-step passing its gates; tag/note milestones in CHANGELOG.
 - No oversampling in the signal chain by default — aliasing is era-correct and deliberate.
 - Python scripts (`scripts/make_fixtures.py`, `scripts/analyze.py`) run in a `.venv` that is
   not kept in the tree. Recreate it with `python3 -m venv .venv && .venv/bin/pip install -r
-  requirements.lock.txt` before using `.venv/bin/python` per README.md.
+  requirements.lock.txt`, then run them with `.venv/bin/python`.
 
 ## Definition of verify (per milestone)
 1. `cmake --build` clean (no new warnings in project code).
@@ -130,6 +130,31 @@ direct `g.setFont` in a view must go through its `floorPt`/`floored`/`silkFont (
 to the parameter default); `--slider-audit` on both snapshot tools (in ctest) walks every
 `juce::Slider` in the editor and the pop-out panel and fails on any that is not a house
 `zqsfx::ui::Dial` with that behaviour, so a plain `juce::Slider` cannot be added unnoticed.
+
+**House first wave (v0.39, zqsfx_ui v0.7.1).** The header is wordmark left, preset bar centred,
+`zqsfx::ui::LogoMark` right (`BrokenEditor::logoH` = 37 design px, 24 px on screen at the 0.65x
+floor; brought in front of the grime). The mark and the wordmark open the module's `AboutBox`,
+hosted on the editor itself (not on `content`, whose `resized()` fronts the grime); its
+`AboutInfo` comes from `BrokenEditor::makeAboutInfo()`. The editor owns an `UpdateNotice` with id
+`broken` / `brokenfx`. Every tool that builds an editor must keep the update check off the
+network and the real settings folder: `ui_snapshot.cpp`'s `main()` sets `ZQSFX_UPDATE_URL=off` and
+`ZQSFX_UPDATE_SETTINGS_DIR` to a temp folder unless the caller set them; set both by hand for
+pluginval. Resting displays: `BrokenProcessor::activity` (`zqsfx::ui::ActivityFlag`) notes the
+louder of each block's input and output peak; `PeakMeter` and `TunerDisplay` rest on silence or
+when hidden (`RestClock` with the flag); `WaveformDisplay`, `CurveEditor`, `HarmonicEditor`,
+`OscEditor` are displays of settings and rest only while hidden (`nullptr`); `SampleEditor` keeps
+polling and only stops its playhead repaint while resting. Gate: `--house-audit` on both snapshot
+tools (ctest). Typing values: `ui::installReadoutParsers` (`ui/ReadoutParse.h`, end of the editor
+constructor) gives every Dial a parser in the units its readout shows (a `Knob` `fmt` formatter has
+no inverse, so without it "50 %" typed into a 0..1 knob set 1.0); `--slider-audit` fails on any
+knob whose typed readout does not come back as the same readout. Both plugins set
+`EDITOR_WANTS_KEYBOARD_FOCUS TRUE`. The output meter reads `BrokenProcessor::takeOutputPeak()`
+(the loudest peak since its last read, held lock-free by `noteOutputPeak` in `processBlock`) and
+does its own 20 dB/s fall; it drains at 4 Hz while resting and once on construction. The two
+snapshot tools are built with `ZQSFX_UI_TESTING=1` (RestClock test hooks; never a plugin target).
+Release zips: `scripts/package_macos_release.sh`. Version gate:
+`plugin/tools/version_gate.sh` (fast check): the CMake version must head a CHANGELOG entry
+(`## <date> - vX.Y.Z: ...`) and appear in the README.
 
 Broken FX reports latency: the Input FM stage (`InputVarispeed`) runs at a constant
 `D0 - 1` samples in the FX build (2399 at 48 kHz) and the bypass path is delayed to

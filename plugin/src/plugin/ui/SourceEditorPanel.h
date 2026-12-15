@@ -38,6 +38,10 @@ public:
         setWantsKeyboardFocus (true);
         applyMode();
         startTimerHz (8);
+
+        // The sample editor takes focus only to catch keys; a ring around the whole pop-out marks nothing.
+        zqsfx::ui::markOwnFocusRing (sampleEditor);
+        zqsfx::ui::enableFocusRings (*this);
     }
 
     ~SourceEditorPanel() override { stopTimer(); }

@@ -386,5 +386,28 @@ private:
     float lastValue = 0.0f;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OscEditor)
+
+public:
+    // House resting display (zqsfx_ui RestClock): a display of settings, so it rests only while hidden.
+    bool isResting() const noexcept { return rest.isResting(); }
+   #if ZQSFX_UI_TESTING
+    zqsfx::ui::RestClock& restClockForTesting() noexcept { return rest; }
+    bool isPollingForTesting() const noexcept { return isTimerRunning(); }
+   #endif
+
+private:
+    void onRestChanged (bool resting)
+    {
+        if (resting)
+            stopTimer();
+        else
+        {
+            timerCallback(); // catch up on anything changed while resting
+            startTimerHz (15);
+        }
+    }
+
+    zqsfx::ui::RestClock rest { *this, nullptr, [this] (bool r) { onRestChanged (r); } }; // last: its callback touches the members above
+
 };
 } // namespace broken::ui

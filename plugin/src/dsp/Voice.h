@@ -3,7 +3,9 @@
 // Source → Modulator → Waveshaper → Filter(+env) → Resonator → SpectralInv → Delay → AmpEnv.
 // Everything downstream of the voice sum (colour, tape, output) lives in Engine.
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include "SourceEngine.h"
 #include "TapeShift.h"
 #include "InputVarispeed.h"
@@ -84,6 +86,10 @@ public:
     void prepare (double sampleRate)
     {
         sr = sampleRate;
+        // 10 ms one-pole: long enough to hide a host's per-block parameter steps, short
+        // enough that a knob move still feels immediate (AT-74)
+        smoothCoef = 1.0f - (float) std::exp (-1.0 / (0.010 * sampleRate));
+        smoothSnap = true;
         src.prepare (sampleRate);
         liveShift.prepare (sampleRate);
         inputFM.prepare (sampleRate);
@@ -106,11 +112,45 @@ public:
         dly.prepare (sampleRate);
     }
 
+    // Silence now: envelopes to idle and every stage's memory cleared, without re-deriving
+    // coefficients or touching buffer sizes (Engine::reset, AT-139/140). Allocation-free.
+    // The glided PITCH and MOD AMOUNT snap to their targets on the next applyParams.
+    void reset() noexcept
+    {
+        aenv.reset();
+        fenv.reset();
+        auxenv.reset();
+        src.reset();
+        liveShift.reset();
+        inputFM.reset();
+        flat.reset();
+        mod.reset();
+        ws.reset();
+        flt.reset();
+        res.reset();
+        inv.reset();
+        dly.reset();
+        smoothSnap = true;
+        lastSourceSample = 0.0f;
+        lastDrySample = 0.0f;
+        modTablePhase = 0.0;
+    }
+
     void applyParams (const VoiceParams& p)
     {
         vp = p;
+        // PITCH (with FINE folded in) and MOD AMOUNT are block-rate in the snapshot but
+        // audible as steps when a host automates them, so render() glides them per sample
+        // (AT-74). Snap, never glide, on the first block after prepare() and for an idle
+        // instrument voice: a parameter set while no note sounds must not slide in at note-on.
+        if (smoothSnap || (p.sourceMode != SourceEngine::Input && ! aenv.isActive()))
+        {
+            pitchSm = p.sourcePitch;
+            modAmtSm = p.modAmount;
+            smoothSnap = false;
+        }
         src.setMode (p.sourceMode);
-        src.setTranspose (p.sourcePitch + detuneSemis); // aux->pitch is applied per sample in render()
+        src.setTranspose (pitchSm + detuneSemis); // aux->pitch is applied per sample in render()
         src.setOscWave (p.oscWave);
         src.setOscMode (p.oscMode);
         src.setHarmonics (p.harmonics.data());
@@ -128,11 +168,10 @@ public:
         flat.setResponseMs (p.flatResponseMs);
         inv.setType (p.invType);
         // PITCH is live on the Input source: varispeed on a tape loop (DSP-NOTES §14)
-        liveShift.setSemitones (p.sourcePitch < -48.f ? -48.f
-                                : (p.sourcePitch > 48.f ? 48.f : p.sourcePitch));
+        liveShift.setSemitones (std::clamp (pitchSm, -48.f, 48.f));
         mod.setFreqHz (p.modFreq);
         mod.setWave (p.modWave);
-        mod.setAmount (p.modAmount);
+        mod.setAmount (modAmtSm);
         ws.setCurve (p.wsCurve);
         ws.setDriveDb (p.wsDriveDb);
         ws.setMorph (p.wsMorph);
@@ -176,6 +215,13 @@ public:
         velocity = vel;
         if (retrigger || ! aenv.isActive())
         {
+            // a new note on a voice that is still sounding (stolen, releasing, retriggered) must
+            // start at the current PITCH and MOD AMOUNT, not glide from the old note's values
+            if (vp.sourceMode != SourceEngine::Input)
+            {
+                pitchSm = vp.sourcePitch;
+                modAmtSm = vp.modAmount;
+            }
             src.noteOn (midiNote, seed);
             aenv.gateOn (vel);
             fenv.gateOn (1.0f);
@@ -188,6 +234,9 @@ public:
     bool isActive() const { return aenv.isActive(); }
     int currentNote() const { return note; }
     float getPlayhead01() const { return src.getPlayhead01(); }
+    // glided values, for the at-rest bit-identity test
+    float smoothedPitch() const     { return pitchSm; }
+    float smoothedModAmount() const { return modAmtSm; }
     float getLastSourceSample() const { return lastSourceSample; }
     float getLastDrySample()    const { return lastDrySample; }
 
@@ -214,7 +263,15 @@ public:
         else if (m > 1.0f) m = 1.0f;
         const float auxRaw = auxenv.processSample() * vp.auxAmount;
 
-        float modAmt = vp.modAmount + (vp.auxDest == 3 ? auxRaw : 0.0f);
+        // per-sample glide of the two block-rate controls; exactly equal to the target
+        // once settled, so a still control renders bit-identically to before
+        const float pitchPrev = pitchSm;
+        pitchSm = glide (pitchSm, vp.sourcePitch);
+        modAmtSm = glide (modAmtSm, vp.modAmount);
+        if (vp.sourceMode == SourceEngine::Input && (pitchSm > pitchPrev || pitchSm < pitchPrev))
+            liveShift.setSemitones (std::clamp (pitchSm, -48.f, 48.f));
+
+        float modAmt = modAmtSm + (vp.auxDest == 3 ? auxRaw : 0.0f);
         modAmt = modAmt < 0.0f ? 0.0f : (modAmt > 1.0f ? 1.0f : modAmt);
         mod.setAmount (modAmt);
 
@@ -222,8 +279,7 @@ public:
         const bool fmActive = vp.modOn && vp.modMode == 2;
         const float rFM = fmActive ? vp.fmIndex * modAmt * m : 0.0f;
         src.setRateMod (rFM); // SourceEngine::processSample ignores this for Input (see below)
-        if (vp.auxDest == 4)
-            src.setTranspose (vp.sourcePitch + detuneSemis + auxRaw * 12.0f);
+        src.setTranspose (pitchSm + detuneSemis + (vp.auxDest == 4 ? auxRaw * 12.0f : 0.0f));
 
         float x = src.processSample (input);
         if (vp.sourceMode == SourceEngine::Input)
@@ -235,7 +291,7 @@ public:
             // is not delayed to match TapeShift's read taps, so ~50% with FINE detune
             // gives a chorus with some comb colour. Skipped while TapeShift is in its
             // exact-bypass range (|PITCH| < 0.01 st) so the unity null stays bit-true.
-            if (vp.pitchMix < 0.999f && std::abs (vp.sourcePitch) >= 0.01f)
+            if (vp.pitchMix < 0.999f && std::abs (pitchSm) >= 0.01f)
                 x = vp.pitchMix * x + (1.0f - vp.pitchMix) * liveDry;
             // FM on Input (docs/DSP-NOTES.md §14a): the Input source ignores setRateMod
             // above (it has no "rate" to modulate -- it is the live signal itself), so FM
@@ -289,6 +345,14 @@ public:
     }
 
 private:
+    float glide (float cur, float target) const
+    {
+        const float d = target - cur;
+        const float next = cur + d * smoothCoef;
+        // float rounding can leave the one-pole short of the target for good; land on it
+        return (! (next > cur || next < cur) || std::abs (d) < 1.0e-6f) ? target : next;
+    }
+
     // Table mod source (DSP-NOTES §2a "Table"): own phase over the Engine-owned table,
     // exactly like SourceEngine::tickModSource's modPhase for Sample/Tape.
     float tickTableMod()
@@ -321,6 +385,9 @@ private:
     float velocity = 1.0f;
     float detuneSemis = 0.0f;
     float gainComp = 1.0f;
+    float pitchSm = 0.0f, modAmtSm = 0.0f;   // glided PITCH(+FINE) and MOD AMOUNT
+    float smoothCoef = 0.002f;
+    bool  smoothSnap = true;
     float lastSourceSample = 0.0f;
     float lastDrySample = 0.0f;
     bool freeRun = false;

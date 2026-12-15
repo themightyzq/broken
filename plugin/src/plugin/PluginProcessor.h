@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <zqsfx_ui/audio/ActivityFlag.h> // House resting displays (audio_basics only, no GUI)
 #include "Params.h"
 #include "PresetManager.h"
 #include "dsp/Engine.h"
@@ -24,6 +25,13 @@ public:
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
+    // The host's reset (an AU host calls it on every transport stop and jump; VST3 when
+    // processing stops): every sounding note and every tail (delay, resonator, the FX
+    // input stage, the bypass delay) is silenced, so nothing from before the stop plays
+    // after it (AT-139, AT-140). The TAPE takes, the sample and the parameters are kept.
+    // Any thread: it only raises a flag that the next processBlock acts on, because the
+    // AU wrapper calls it without the callback lock. Allocation-free.
+    void reset() override { resetPending.store (true, std::memory_order_release); }
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
@@ -59,11 +67,16 @@ public:
     void setStateInformation (const void* data, int sizeInBytes) override;
 
     // Snapshot I/O shared by editor and CLI: JSON {"params": {"<id>": <real value>, ...}}.
-    // Only the listed ids are applied, EXCEPT when the root carries "reset": true (the
-    // "00 Init" presets): then every parameter first returns to its declared Params.h
-    // default (the sample region markers excepted, they belong to the loaded sample), the
-    // wrapper's context default is re-applied (applyContextDefaults), and the listed ids
-    // are applied last.
+    // Every preset is applied on top of Init (AT-141): each parameter ends at the value the
+    // file lists, else at its declared Params.h default with the wrapper's context default
+    // over it (contextDefaults), so a preset sounds the same whichever preset came before.
+    // Kept as they are unless the file lists them: the sample region markers (they belong
+    // to the loaded sample). Always kept, even when listed: the performance latches
+    // play.hold, tape.rec, tape.flip and bypass (stepping presets must not stop a latched
+    // PLAY, end a TAPE recording or un-bypass the effect). Each parameter is set once,
+    // straight to its final value. A non-finite listed value (nan,
+    // inf) counts as unlisted (AT-124). The "reset": true key of the 00 Init files is
+    // accepted and no longer needed.
     bool loadSnapshotJson (const juce::var& parsed, juce::String& errorOut);
     juce::var snapshotToJson() const;
 
@@ -72,7 +85,12 @@ public:
     // callback lock, then hands the finished buffer to the audio thread through an atomic
     // pointer (adopted at the top of the next processBlock or prepareToPlay); the buffer it
     // replaces is freed later on this thread, never on the audio thread.
+    // errorOut is a short reason without the path ("not an audio file Broken can read"). A
+    // WAV or AIFF header is never trusted for more frames than the file's bytes can hold,
+    // and no file over maxSampleFrames is read (AT-123: a header claiming 4 billion frames
+    // crashed the host; one claiming 1 billion froze it for 4 to 6 s and took 6 GB).
     bool loadSampleFile (const juce::File& file, juce::String& errorOut);
+    static constexpr juce::int64 maxSampleFrames = (juce::int64) 1 << 27; // 512 MB of float; 46.6 min at 48 kHz
 
     // Table mod source: rebuild the OSCILLATOR-shape table from the current parameters if
     // they changed, off the audio thread. A 60 Hz message-thread timer calls this in a
@@ -144,7 +162,26 @@ public:
     void randomizeParams();
     void undoRandomize();     // restores the exact pre-RND state
     bool hasRandomUndo() const { return hasRandomUndoState; }
-    std::atomic<float> outPeak { 0.0f };
+    // Output meter hand-off: the audio thread keeps the LOUDEST output peak (linear) since the
+    // meter last read it; the meter takes it with takeOutputPeak() and does its own fall. A
+    // held peak, not a decaying one, so a meter that wakes from resting up to 250 ms late still
+    // shows a short one-shot at its true level (b33p's finding, AT-30). Lock-free.
+    float takeOutputPeak() noexcept { return outPeakHold.exchange (0.0f, std::memory_order_relaxed); }
+    void noteOutputPeak (float linearPeak) noexcept
+    {
+        float cur = outPeakHold.load (std::memory_order_relaxed);
+        while (linearPeak > cur && ! outPeakHold.compare_exchange_weak (cur, linearPeak, std::memory_order_relaxed)) {}
+    }
+    // House resting displays: processBlock notes every block's louder of input and output
+    // peak (lock-free counter); the live-sound displays' RestClocks read it to rest after 2 s
+    // below -80 dBFS. Input counts too, so Broken FX's input tuner stays awake on a loud
+    // input even while the chain's output is silent.
+    zqsfx::ui::ActivityFlag activity;
+
+private:
+    std::atomic<float> outPeakHold { 0.0f };
+    static_assert (std::atomic<float>::is_always_lock_free, "the meter hand-off must be lock-free");
+public:
 
     // Note events dropped this session because a block carried more than
     // maxNoteEventsPerBlock note-ons/offs (a MIDI storm): `events` is reserve()'d once in
@@ -158,13 +195,33 @@ public:
     // the callback lock (TapeBuffer's seqlock), then writes the file.
     bool saveTapeToFile (const juce::File& file, juce::String& errorOut);
 
+    // Where a TAPE take dragged out of the panel is written (AT-129): ~/Music/ZQ SFX/<product>
+    // Takes (product: Broken or Broken FX), a folder macOS never empties, so a DAW that links
+    // to the dropped file (Reaper's and Live's usual setting) still finds it next week. If
+    // that folder cannot be made (a sandboxed host), the system temporary folder, as before.
+    // `musicDir` and `tempDir` are parameters so the gate can point them at temp folders.
+    static juce::File takesDirectory (const juce::File& musicDir, const juce::File& tempDir);
+    static juce::File takesDirectory()
+    {
+        return takesDirectory (juce::File::getSpecialLocation (juce::File::userMusicDirectory),
+                               juce::File::getSpecialLocation (juce::File::tempDirectory));
+    }
+
     juce::AudioProcessorValueTreeState apvts;
     PresetManager presets { *this };
 
 private:
     void timerCallback() override;
-    // the wrapper-keyed fresh-instance default (constructor and Init reset share it)
+    // the wrapper-keyed fresh-instance default (constructor and preset loads share it):
+    // the (id, real value) pairs, and their application to the parameters
+    std::vector<std::pair<juce::String, float>> contextDefaults() const;
     void applyContextDefaults();
+    // AT-124: every PARAM value in a saved state that is not a finite number becomes the
+    // parameter's default before the state is adopted
+    void replaceNonFiniteParamValues (juce::ValueTree& state) const;
+    // AT-139/140: everything reset() promises, run at the top of processBlock
+    void resetSoundingState() noexcept;
+    std::atomic<bool> resetPending { false }; // set by reset(), consumed by processBlock
     void adoptPendingSample() noexcept; // audio thread / prepareToPlay only
     void collectRetiredSamples();       // message thread only
 

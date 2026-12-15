@@ -6,7 +6,8 @@
 // via AudioProcessor::setTypeOfNextNewPlugin (thread-local and sticky, so reset after use).
 // Since 2026-10-01 it also gates the "00 Init" preset as a full reset: every parameter
 // back to its Params.h default (sample region excepted), then the same wrapper context
-// default as a fresh instance; other presets still apply only the ids they list.
+// default as a fresh instance. Since 2026-12-04 every other preset lands on Init too (AT-141),
+// and it runs the QA pass's instrument checks (qa_dec04_checks.h).
 // Exit 0 on pass, 1 on any failure.
 
 #include <cmath>
@@ -16,6 +17,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "plugin/PluginProcessor.h"
 #include "plugin/PresetManager.h"
+#include "qa_dec04_checks.h"
 
 namespace
 {
@@ -202,12 +204,14 @@ int main()
                    n + ": after 00 Init the source is the declared default (Sample, 25/25)");
         check (std::abs (real (*p, "sample.regstart") - 0.3f) < 1.0e-4f, n + ": 00 Init leaves the sample region alone");
 
-        // a normal preset is still layered: osc.h05 is not in 01-start-here, so it stays
+        // every preset now lands on top of Init (AT-141, 2026-12-04): osc.h05 is not in
+        // 01-start-here, so it returns to its default instead of keeping the old sound's 77
         setRealValue (*p, "osc.h05", 77.0f);
         const int idx1 = p->presets.indexOf ("01-start-here");
         const bool ok1 = idx1 >= 0 && p->presets.load (idx1, err);
-        check (ok1 && std::abs (real (*p, "osc.h05") - 77.0f) < 1.0e-3f,
-               n + ": a normal preset still applies only the ids it lists");
+        auto* h5 = p->apvts.getParameter ("osc.h05");
+        check (ok1 && std::abs (h5->getValue() - h5->getDefaultValue()) < 1.0e-6f,
+               n + ": a normal preset resets the ids it does not list (AT-141)");
     }
 
     // user-preset folder wiring (2026-10-01, PresetFolder.h): macOS keeps the house folder,
@@ -227,6 +231,41 @@ int main()
        #endif
         juce::ignoreUnused (home, appData);
     }
+
+    // Audit M18 (2026-11-19): adding "Table" as mod.source's 5th choice (v0.35) moved the
+    // normalised value of every choice. Saved state (sessions, presets) stores the choice INDEX,
+    // so it loads unchanged; a host automation lane on Mod Source stores the NORMALISED value
+    // (VST3 does; AU uses the index), so a lane recorded with v0.34's 4 choices plays back
+    // differently. This pins what actually happens, so a later reorder cannot slip by, and so
+    // the README's Known limitations line stays true.
+    {
+        auto p = make (AP::wrapperType_VST3);
+        auto* prm = p->apvts.getParameter ("mod.source");
+        check (prm != nullptr && prm->getNumSteps() == 5, "M18: mod.source has 5 choices (Osc Self Sample Tape Table)");
+        // v0.34: 4 choices, normalised value = index / 3
+        const char* oldNames[] = { "Osc", "Self", "Sample", "Tape" };
+        int shifted = 0;
+        for (int i = 0; i < 4; ++i)
+        {
+            prm->setValueNotifyingHost ((float) i / 3.0f);
+            const int now = (int) std::lround (real (*p, "mod.source"));
+            std::cout << "  v0.34 lane value for " << oldNames[i] << " (" << (float) i / 3.0f << ") now selects "
+                      << prm->getCurrentValueAsText() << " (index " << now << ")\n";
+            if (now != i) ++shifted;
+        }
+        check (shifted == 2, "M18 confirmed: old VST3 automation for Sample now selects Tape, and Tape selects Table (2 of 4 shift)");
+
+        // a saved session/preset keeps its index: Tape stays Tape
+        prm->setValueNotifyingHost (prm->convertTo0to1 (3.0f));
+        juce::MemoryBlock state;
+        p->getStateInformation (state);
+        auto q = make (AP::wrapperType_VST3);
+        q->setStateInformation (state.getData(), (int) state.getSize());
+        check (std::lround (real (*q, "mod.source")) == 3, "M18: saved state loads mod.source by index (Tape stays Tape)");
+    }
+
+    // the 2026-12-04 QA pass (AT-123 to AT-129, AT-139 to AT-141), instrument build
+    qa1204::runAll ([] (bool ok, const juce::String& what) { check (ok, what); });
 
     std::cout << "broken_source_default_check: " << failures << " failures\n";
     return failures == 0 ? 0 : 1;

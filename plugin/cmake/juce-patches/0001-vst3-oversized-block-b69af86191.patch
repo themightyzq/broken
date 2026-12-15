@@ -1,0 +1,45 @@
+From b69af86191d06ab826e1971e05edb6729e48029b Mon Sep 17 00:00:00 2001
+From: Tom Poole <tom@juce.com>
+Date: Fri, 27 Nov 2026 10:28:20 +0000
+Subject: [PATCH] VST3 Client: Fix out-of-bounds write when the host exceeds
+ the prepared block size
+
+---
+ .../juce_audio_plugin_client_VST3.cpp                  | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp b/modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp
+index ede789dd62c..469e58e96bc 100644
+--- a/modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp
++++ b/modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp
+@@ -3747,6 +3747,14 @@ class JuceVST3Component final : public Vst::IComponent,
+         if ((processSetup.symbolicSampleSize == Vst::kSample64) != pluginInstance->isUsingDoublePrecision())
+             return kResultFalse;
+ 
++        // The AudioProcessor and the channel remapping buffers are prepared for blocks up to this size
++        if (! isPositiveAndNotGreaterThan ((int) data.numSamples, preparedBlockSize))
++        {
++            // If this is hit, the host is trying to process more samples than it told us to prepare
++            jassertfalse;
++            return kResultFalse;
++        }
++
+         if (data.processContext != nullptr)
+         {
+             processContext = *data.processContext;
+@@ -3960,6 +3968,7 @@ class JuceVST3Component final : public Vst::IComponent,
+ 
+         bufferMapper.updateFromProcessor (p);
+         bufferMapper.prepare (bufferSize);
++        preparedBlockSize = jmax (0, bufferSize);
+     }
+ 
+     //==============================================================================
+@@ -4036,6 +4045,7 @@ class JuceVST3Component final : public Vst::IComponent,
+ 
+     MidiBuffer midiBuffer;
+     ClientBufferMapper bufferMapper;
++    int preparedBlockSize = 0;
+ 
+     bool active = false;
+ 

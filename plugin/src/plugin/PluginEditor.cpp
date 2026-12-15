@@ -35,51 +35,60 @@ void BrokenEditor::Logo::paint (juce::Graphics& g)
 
 }
 
-void BrokenEditor::AboutOverlay::paint (juce::Graphics& g)
+zqsfx::ui::AboutInfo BrokenEditor::makeAboutInfo()
 {
-    auto full = getLocalBounds().toFloat();
-    g.setColour (juce::Colours::black.withAlpha (0.72f)); // dim the rack behind
-    g.fillRect (full);
+    zqsfx::ui::AboutInfo info;
+    info.productName = productName();
+    info.version     = BROKEN_VERSION;
+    // The old overlay's own lines (the version, licence and company rows are the House box's).
+    info.credits     = { "A sample mangler in the spirit of vintage sample-mangling hardware, "
+                         "as heard all over early-90s industrial records.",
+                         "Knobs: CC0 designs from the g200kg KnobGallery (SolurOathLabs, dh96, C. Anders).",
+                         "Fonts: Barlow Condensed, VT323, IBM Plex Mono (SIL OFL).",
+                         "Built with JUCE." };
+    info.sourceUrl   = "https://github.com/themightyzq/broken";
+    info.processor   = &proc;   // the "Delay:" row, read live (Broken FX: its fixed input-stage delay)
+    info.productId   = updateProductId();
+    return info;
+}
 
-    auto panel = getLocalBounds().withSizeKeepingCentre (560, 360).toFloat();
-    g.setGradientFill (ui::gradients::panel (panel));
-    g.fillRect (panel);
-    g.setColour (ui::colour::panelBorder);
-    g.drawRect (panel, 1.0f);
+void BrokenEditor::showAboutBox()
+{
+    if (updateNotice != nullptr)
+        updateNotice->refresh();
+    // Hosted on the editor, not on `content`: Content::resized() brings the grime to the
+    // front, which would paint over a box living inside it. The box covers the whole window.
+    zqsfx::ui::AboutBox::show (*this, makeAboutInfo(), &logo);
+}
 
-    auto* lnf = dynamic_cast<ui::BrokenLookAndFeel*> (&getLookAndFeel());
-    auto r = panel.reduced (28.0f).toNearestInt();
+void BrokenEditor::childrenChanged()
+{
+    // AboutBox::show adds the box to this editor, which lands here; so does every other child
+    // change, which this re-checks harmlessly. Each box is also watched (adding twice is a
+    // no-op), so its removal is heard even when the window is not on screen.
+    if (tearingDown)
+        return;
+    for (auto* c : getChildren())
+        if (dynamic_cast<zqsfx::ui::AboutBox*> (c) != nullptr)
+            c->addComponentListener (this);
+    updatePanelAccessibility();
+}
 
-    g.setColour (ui::colour::silkTitle);
-    g.setFont (lnf != nullptr ? lnf->silkFont (this, 22.0f, true).withExtraKerningFactor (0.3f)
-                              : juce::Font (juce::FontOptions (20.0f, juce::Font::bold)));
-    g.drawText (
-#if BROKEN_FX
-        "BROKEN FX",
-#else
-        "BROKEN",
-#endif
-        r.removeFromTop (30), juce::Justification::centredLeft);
+void BrokenEditor::componentParentHierarchyChanged (juce::Component& c)
+{
+    if (c.getParentComponent() != this) // an About box left the editor (close())
+        c.removeComponentListener (this);
+    updatePanelAccessibility();
+}
 
-    g.setFont (lnf != nullptr ? lnf->silkFont (this, 13.0f, false)
-                              : juce::Font (juce::FontOptions (12.0f)));
-    g.setColour (ui::colour::silkLabel);
-    const char* lines[] = {
-        "Version " BROKEN_VERSION "  -  ZQ SFX",
-        "",
-        "A sample mangler in the spirit of vintage sample-mangling hardware,",
-        "as heard all over early-90s industrial records.",
-        "",
-        "Free software under GPLv3 - source available from ZQ SFX.",
-        "",
-        "Knobs: CC0 designs from the g200kg KnobGallery (SolurOathLabs, dh96, C. Anders).",
-        "Fonts: Barlow Condensed, VT323, IBM Plex Mono (SIL OFL).",
-        "",
-        "Click anywhere to close.",
-    };
-    for (auto* line : lines)
-        g.drawText (juce::String::fromUTF8 (line), r.removeFromTop (22),
-                    juce::Justification::centredLeft);
+void BrokenEditor::updatePanelAccessibility()
+{
+    if (tearingDown)
+        return;
+    bool aboutOpen = false;
+    for (auto* c : getChildren())
+        aboutOpen = aboutOpen || dynamic_cast<zqsfx::ui::AboutBox*> (c) != nullptr;
+    content.setAccessible (! aboutOpen);
 }
 
 void BrokenEditor::Content::paint (juce::Graphics& g)
@@ -149,10 +158,13 @@ void BrokenEditor::Content::resized()
     auto area = getLocalBounds();
 
     auto top = area.removeFromTop (headerH);
+    // House header: wordmark left, preset bar centred, ZQ SFX mark right
     owner->title.setBounds (top.removeFromLeft (150).withTrimmedLeft (14));
-    // preset cluster hugs the right edge at a sane width; the gap in between stays chassis
-    auto bar = top.reduced (6, 4);
-    owner->presetBar.setBounds (bar.removeFromRight (juce::jmin (620, bar.getWidth())));
+    auto markArea = top.removeFromRight (logoH + 28); // mark plus clear space each side
+    owner->logo.setBounds (markArea.withSizeKeepingCentre (logoH, logoH).translated (-10, 0)); // clear of the corner screw
+    auto bar = getLocalBounds().removeFromTop (headerH).reduced (6, 4);
+    const int barW = juce::jmin (620, top.getWidth() - 12);
+    owner->presetBar.setBounds (bar.withSizeKeepingCentre (barW, bar.getHeight()));
 
     area.removeFromTop (4);
     owner->mangleView.setBounds (area.removeFromTop (mangleH));
@@ -163,8 +175,7 @@ void BrokenEditor::Content::resized()
     owner->grime.setBounds (getLocalBounds());
     owner->grime.setVisible (true);
     owner->grime.toFront (false);
-    owner->about.setBounds (getLocalBounds());
-    owner->about.toFront (false); // above the grime: it must eat clicks while open
+    owner->logo.toFront (false); // the ZQ SFX mark never wears the grime (style guide section 5)
 }
 
 BrokenEditor::BrokenEditor (BrokenProcessor& p)
@@ -180,10 +191,15 @@ BrokenEditor::BrokenEditor (BrokenProcessor& p)
 
     content.owner = this;
     content.addAndMakeVisible (title);
-    title.setTooltip ("About Broken \xe2\x80\x94 version, licence, credits.");
+    title.setTooltip ("About " + juce::String (productName()) + juce::String::fromUTF8 (" \xe2\x80\x94 version, delay, licence, credits."));
     title.setMouseCursor (juce::MouseCursor::PointingHandCursor);
-    title.onClick = [this] { about.setVisible (true); about.toFront (false); };
-    content.addChildComponent (about); // hidden until the logo is clicked
+    title.onClick = [this] { showAboutBox(); };
+    logo.onClick = [this] { showAboutBox(); };
+    content.addAndMakeVisible (logo);
+    // House Update notice: reads the Hub's version file at most once a day, in the background,
+    // and badges the mark when a newer version exists. Never downloads or installs anything.
+    // Tests switch it off with ZQSFX_UPDATE_URL=off and ZQSFX_UPDATE_SETTINGS_DIR.
+    updateNotice = std::make_unique<zqsfx::ui::UpdateNotice> (logo, updateProductId(), BROKEN_VERSION);
     content.addChildComponent (grime);   // made visible + sized in Content::resized
     content.addAndMakeVisible (presetBar);
     content.addAndMakeVisible (mangleView);
@@ -240,10 +256,21 @@ BrokenEditor::BrokenEditor (BrokenProcessor& p)
     if (auto v = proc.apvts.state.getProperty (kEditorWidth); ! v.isVoid())
         w = juce::jlimit (juce::roundToInt (designW * 0.65), designW * 2, (int) v);
     setSize (w, juce::roundToInt ((double) w * designH / designW));
+
+    zqsfx::ui::enableFocusRings (*this);
+    // typed values read in the units each knob's readout shows ("50 %", "10.3 kHz")
+    ui::installReadoutParsers (*this);
 }
 
 BrokenEditor::~BrokenEditor()
 {
+    // A box still open is deleted by the Component destructor after this one has run; it
+    // must not call back into this half-destroyed editor (tearingDown stops childrenChanged,
+    // which JUCE still sends while the members go, from re-attaching it).
+    tearingDown = true;
+    for (auto* c : getChildren())
+        c->removeComponentListener (this);
+    updateNotice.reset();
     setConstrainer (nullptr);
     setLookAndFeel (nullptr);
 }

@@ -1581,3 +1581,208 @@ plus my own findings on the same shot.
   every Broken and Broken FX knob already had keyboard focus, Shift+arrow and double-click to
   default). New `broken_ui_slider_audit` and `broken_fx_ui_slider_audit` ctest entries check it for every slider
   in both editors (ctest 148, was 146).
+
+## Unreleased - 2026-10-20: quick pre-commit check
+- 2026-10-20: Added a quick pre-commit check, `plugin/tools/check.sh`. It builds and runs every registered
+  test, and the instrument start-up check (`source_default_check`) now also confirms that a note played on
+  the on-screen keyboard makes sound (commit ce10d60).
+- 2026-10-20: Made that quick check faster, and the commit hook now goes through one shared hook for the whole
+  JUCE repository (commit 0505037).
+
+## Unreleased - 2026-11-11: visible keyboard focus rings
+- 2026-11-11: Pressing Tab in Broken and Broken FX now shows a visible ring on every button, dropdown and
+  toggle (before, only the knobs showed one). zqsfx_ui moves from v0.5.0 to v0.6.0 for this; no colours or
+  sizes changed. New `broken_ui_focus_audit` and `broken_fx_ui_focus_audit` ctest entries fail if any
+  focusable control in either editor or the pop-out window has no ring (ctest 150, was 148).
+
+## 2026-11-19 - v0.39.0: House first wave, microphone permission, release packaging
+Releases the two "Unreleased" entries above (the quick pre-commit check and the visible keyboard
+focus rings) together with the pre-launch re-release work (AT-30, from the 2026-11-18 release audit).
+- **zqsfx_ui v0.6.1 -> v0.7.1.** The pin change alone renders both editors byte-identical to before.
+- **The ZQ SFX mark** sits at the right of the header (House header: name left, preset bar centred,
+  mark right), 37 design px tall, 25 px on screen at the 0.65x size floor. It never wears the grime.
+- **The House About box replaces Broken's own overlay.** The mark (or the BROKEN name) opens it:
+  version, the delay the plugin reports (Broken FX: "Delay: 2399 samples (50.0 ms at 48 kHz)";
+  Broken: "Delay: none"), the old credits including the knob kit, licence, source link, the
+  company's contact rows and the Update notice panel.
+- **Update notice.** A "!" on the mark when the Hub's version file lists a newer Broken (id
+  `broken`) or Broken FX (id `brokenfx`); checked at most once a day, never downloads anything,
+  switchable off in the About box.
+- **Typing values.** Every knob (49 in the instrument, 49 in FX, plus the pop-out's) takes a typed
+  value from its right-click menu or Return; the value reaches the host as one complete change.
+  Both plugins now set `EDITOR_WANTS_KEYBOARD_FOCUS TRUE` (without it a VST3 window ignores the
+  keys and an AU view refuses focus). Typed text is read in the units the knob shows
+  (`plugin/src/plugin/ui/ReadoutParse.h`): before that fix, typing a knob's own readout gave the
+  wrong value on 28 of 147 checks, for example "50 %" set a mix knob to 100 % and "10.3 kHz" set
+  RATE to 8 kHz. Now "50" or "50 %" gives half, and "19.6", "19.6 kHz" or "12000 Hz" all work on
+  RATE. `--slider-audit` now fails on any knob that does not know its parameter or whose typed
+  readout does not come back as the same readout (0 of 147 now); `--house-audit` checks the
+  typed forms above.
+- **Resting displays.** The output meter and both tuners stop updating (empty well; dim mark) while
+  the window is hidden or after 2 s below -80 dBFS, and wake at the first loud block; input counts
+  as sound, so Broken FX's input tuner stays awake on a loud input. The waveform, sample editor
+  waveform and the curve, harmonic and oscillator editors are displays of settings: they rest only
+  while hidden (the sample editor's playhead also rests in silence). The processor notes each
+  block's peak in a lock-free `zqsfx::ui::ActivityFlag` (no allocation, no lock).
+- **The output meter holds what it missed.** The audio thread used to hand the meter a peak that
+  decayed by x0.8 per block, so a meter waking from rest (it looks 4 times a second) showed a short
+  one-shot about 40 dB low. It now keeps the loudest peak since the meter's last read (an atomic
+  compare-exchange, no lock); the meter takes it, reads it at once on waking, and falls at the
+  House rate of 20 dB/s measured in real time (before, the fall depended on the host's block size).
+  `--house-audit` plays a 10 ms burst while the meter rests: it wakes showing the burst's true
+  peak (0.17 dBFS instrument, -3.55 dBFS FX; with the read-on-wake removed it showed nothing).
+  The tuners need no change: a 10 ms burst is too short to give a pitch reading at all.
+  While resting, the meter drains the held peak 4 times a second, and a newly opened window drops
+  it, so reopening never flashes an old peak (`--house-audit` checks both; each went red with its
+  fix removed, showing 0.17 dBFS from a burst that played long before).
+- **Typed text in "%" knobs** (0..1 parameters shown in %) is now a percentage: "0.5" means
+  0.5 %, where it used to mean half. "1e3" and "2k" both mean 1000.
+- **Host bypass keeps the delay** (already true since v0.37.0, re-proved): Broken FX's bypass is
+  the host's bypass parameter, and bypassed output is the input delayed by exactly the reported
+  2399 samples at 48 kHz (`broken_fx_check` (g): 0 samples differ over 20 blocks).
+- **Microphone permission** (audit X1): both Standalone apps now declare microphone use, so macOS
+  asks once and live input works (Broken's Input source, all of Broken FX).
+- **Licence texts** (audit X2): `licenses/knobs/PROVENANCE.md` (gallery ids, authors, CC0) and a
+  `licenses/README.md` index beside the font licences.
+- **Release zips** (audit X4): `scripts/package_macos_release.sh` makes the four macOS zips with
+  `ditto` (keeps the "executable" flag) under the names the Hub installer expects, unpacks each
+  one and fails if any program inside cannot run.
+- **Known limitations** (audit X6): a README section with the measured delays, the old Mod Source
+  automation shift, the mono instrument, bypass cutting the tail, samples saved by path. Measuring
+  for it found one more: the instrument's Input source with FM on adds 2398 samples (50 ms at
+  48 kHz) the host is not told about (0 with FM off; an impulse through `broken_cli`). It was in
+  DSP-NOTES section 14a as a design choice; it is now in the README.
+- **Mod Source automation** (audit M18, checked): confirmed real. A VST3 automation lane recorded
+  before v0.35 now plays Sample as Tape and Tape as Table; saved state is unaffected (it stores the
+  index). Not fixable without breaking every session since v0.35, so it is a Known limitation, and
+  `broken_source_default_check` pins the mapping.
+- **Version gate:** the fast check now fails when `plugin/CMakeLists.txt`'s version is missing from
+  a CHANGELOG heading or the README (`plugin/tools/version_gate.sh`).
+- New ctest entries `broken_ui_house_audit` and `broken_fx_ui_house_audit` (mark placement and
+  size, update notice, About box contents and Escape, resting while hidden and in silence, waking,
+  the held meter peak, typed units, the activity flag); ctest 152. CI's pluginval step runs with
+  the update check switched off. `broken_ui_snapshot --about-png <prefix>` renders the open About
+  box for looking at.
+
+## Unreleased - 2026-11-21: Pitch, Fine and Mod Amount glide when automated (AT-74, partly fixed)
+- **Fixed: PITCH stepped at host block boundaries.** `Voice` read PITCH (FINE and pitch bend are
+  folded into it) and MOD AMOUNT once per block. On a default Broken FX at 333- and 256-sample
+  blocks, a 110 Hz tone moved with 31 and 26 times more change at block boundaries than between
+  them (the limit is 3); now 0.9 and 1.1. `plugin/src/dsp/Voice.h` glides PITCH and MOD AMOUNT per
+  sample with a 10 ms one-pole smoother. A still control renders bit-identically to before; the
+  first block after `prepare()`, and an idle instrument voice, snap instead of gliding. Instrument
+  and effect share the code, so both are covered.
+- **Fixed: the click when PITCH or FINE passes through 0** (FINE's 1 to 2 clicks). `TapeShift` swapped
+  instantly between its exact bypass and the delayed tape read at |PITCH| < 0.01 st; it now fades
+  between them over its 10 ms handoff. A control resting at 0 is still the exact bypass.
+- **Not fixed, and not caused by block stepping (found while fixing):**
+  - MOD AMOUNT's 22 to 23 clicks: they come out the same still at 0.6 to 1.0 (0, 23, 61, 61 clicks at
+    0.3, 0.6, 0.8, 1.0), so they are the default chain's own sound, not stepping. Left as is: changing
+    it would change the default sound.
+  - FINE and MOD AMOUNT's block stepping was already below the limit; their ratios are now ~1.
+- **Behaviour changes to know about:** PITCH, FINE and pitch bend now glide over about 10 ms
+  instead of moving in block steps. Unison detune reaches the source one block earlier than
+  before (it is now applied per sample from the glided value, not from the previous block's
+  detune). On the instrument, a new note on a voice that is still sounding (stolen, releasing,
+  retriggered) starts at the current PITCH and MOD AMOUNT with no glide.
+- New gates: `plugin/src/tests/test_automation_smooth.cpp` (ctest "[automation]", engine level) and
+  `broken_fx_automation_check` (the real Broken FX processor, 0 to 1 over 2 s at 333 and 256 blocks;
+  fails on a boundary ratio of 3 or more, or any click on Pitch and Fine; Mod Amount's clicks are
+  printed, not gated). Pitch's block-step tests and the through-0 tests fail without the fixes.
+
+## Unreleased - 2026-12-05: fixes from the 0.39.0 QA pass (AT-123 to AT-129, AT-139 to AT-141)
+Found by the QA team's play-test of the 0.39.0 builds (2026-12-04). Both plugins unless named.
+- **Fixed: a WAV that lies about its length crashed or froze the host (AT-123).** The loader
+  trusted the header's frame count. A 446-byte 8-bit WAV claiming 4 GB threw out of memory and
+  took the DAW down (also when a session naming it was reopened); a 46-byte one claiming 1.07
+  billion frames froze the load for 3.5 to 6.2 s and took about 6 GB. Now a WAV or AIFF is never
+  read for more frames than its bytes can hold, nothing over 134 million frames (46.6 min at
+  48 kHz) is read, and the file is decoded in 65536-frame blocks. Both hostile files now load in
+  under 1 ms (at most 446 and 23 frames); an honest 1 s stereo file still loads all 48000 frames.
+  QA's 20 hostile files through `broken_cli` now all finish in 0.05 to 0.12 s and at most 158 MB
+  (the lying one took 3.5 to 6.2 s; the 4 GB one aborted). Call: a WAV with no audio in it is now
+  refused ("the file holds no audio") and the loaded sample stays; it used to load as an empty
+  slot. RF64 files are refused as before (JUCE's reader does not open them).
+- **Fixed: "nan" and "inf" reached the sound (AT-124).** A saved session or preset holding a
+  non-finite value now loads that control's default; text a host types into a parameter ("nan",
+  "inf", "-inf", "1e999") leaves it where it was, and so does the same text typed into a knob.
+  A session with nan Drive, inf Pitch Mix and -inf on a harmonic now renders only finite samples.
+  A damaged value takes the default a fresh instance has in that host, so a session with every
+  value nan opens exactly like a new Broken (on Noise in a DAW) and sounds.
+- **Fixed: SAVE silently replaced a USER preset of the same name (AT-125).** Every fresh instance
+  offered "my sound", so a second save wiped the first. SAVE now offers the first free name ("my
+  sound 2"...), asks Replace / Cancel before replacing, and after a save the box shows the USER
+  preset, not a factory one with the same name.
+- **Fixed: dropping a file Broken cannot read did nothing visible (AT-126).** The waveform display
+  now says "CAN'T LOAD <file>: <reason>" for 8 seconds (and gives a screen reader the same text);
+  the sample that was loaded stays. The reasons are short and never show a folder path.
+- **Fixed: a decimal comma was misread (AT-127).** Typing "12,5" set 12, "22,05 kHz" set 22 kHz.
+  A comma is now read as a decimal point when there is no point in the text ("1,000" is 1.0).
+- **Fixed: screen readers (AT-128).** While the About box is open, VoiceOver could still move to
+  and turn the knobs behind it; the panel is now out of reach until the box closes. The `<`, `>`
+  and `...` buttons were read as "less-than", "greater-than" and "dot dot dot"; they are now
+  "Previous preset", "Next preset" and "Preset actions".
+- **Fixed: a dragged TAPE take vanished after a few days (AT-129).** It was written to the system
+  temporary folder, which macOS empties, so a DAW that linked to the file lost it. Takes now go
+  to `~/Music/ZQ SFX/Broken Takes` (`Broken FX Takes`), falling back to the temporary folder only
+  if that cannot be made.
+- **Fixed: Broken kept sounding after the host stopped (AT-139).** The instrument ignored the
+  host's reset and MIDI All Notes Off (CC 123) and All Sound Off (CC 120), so a stop or panic left
+  notes and tails playing. Now a reset or CC 120 silences everything at once, CC 123 releases
+  every note (tails ring out), each at its own position in the block, and a latched PLAY sounds
+  again straight after. The TAPE takes, the sample and the controls are kept.
+- **Fixed: Broken FX played old audio after a stop or jump (AT-140).** The host's reset did not
+  clear the delay, resonator, input stage or bypass delay. With delay mix 0.5 and feedback 0.6
+  the tail after a reset is now below -100 dBFS (it rang on above -40 dBFS without the reset).
+- **Fixed: a preset sounded different depending on the one before it (AT-141).** Only the 00
+  Init presets reset the controls they did not list; every other preset applied just its own
+  values on top of the last sound (01 Start Here reached from 10 Death Vocal kept Mod Amount at
+  0.9 instead of 0). Every preset now loads on top of Init: all 17 instrument and 15 FX factory
+  presets give the same settings whichever preset came before (was not checked). Call: PLAY's
+  latch, TAPE record and flip, and bypass are never changed by a preset, even one that lists
+  them (two factory presets list PLAY off and 32 list bypass off, so stepping presets would
+  stop a latched PLAY or undo the host's bypass); the sample region is kept
+  unless the preset lists it.
+- New gates: `plugin/src/cli/qa_dec04_checks.h`, run by `broken_source_default_check` and
+  `broken_fx_check` (hostile files, non-finite values, preset paths, reset and panic, SAVE,
+  take folder), and `--house-audit` on both snapshot tools (the drop error, comma typing, the
+  About box and button names). Each was seen to fail with its fix taken out.
+
+## Unreleased - 2026-12-05: the VST3 no longer crashes a host that sends bigger blocks than it announced
+- **Fixed: a host that sent more samples than it announced could crash with the Broken or Broken
+  FX VST3 loaded.** JUCE's VST3 layer (8.0.6 here) copied the extra samples past the end of
+  buffers sized for the announced block. The build now carries JUCE's own fix (commit
+  `b69af86191`, not yet in a JUCE release), applied to the downloaded JUCE in the build folder:
+  such a block is refused and the host gets its audio back untouched, as the AU already did.
+  Files: `plugin/cmake/juce-patches/` (the patch, the script that applies it, a README saying
+  when to delete it). New gate `juce_vst3_oversized_block` (ctest, macOS, under Guard Malloc): a
+  test VST3 built with this project's JUCE must process 512-sample blocks, refuse 513, 1024 and
+  4096 after a 512 announcement, then process 512 again. It crashed (SIGSEGV) before the patch.
+  Full tier (Universal Release): ctest 166/166; pluginval strictness 10 passes on both VST3s
+  (`--skip-gui-tests`: the editor-opening tests wait for a real-window go); verify-bundle ok on
+  all 3 bundles of each plugin; the built Broken and Broken FX VST3s pass the same block sequence
+  under Guard Malloc. The AU is untouched by the patch.
+
+## Unreleased - 2026-12-15: SAVE offers "my sound 2", not "my sound edit edit"
+- **Changed: the name the SAVE box offers counts up (AT-162).** It added " edit" to the loaded
+  preset's name every time, so saving again and again gave "my sound edit", "my sound edit edit"
+  (found by ZQ on the 0.39.0 walk). It now offers "my sound 2", "my sound 3", and so on, always a
+  name no USER preset has; "take 5" leads to "take 6", and a factory preset's name gets a 2. Only a
+  number of 1 to 3 digits after a space counts up, so "winter 2026", "hit 07" and "808" keep their
+  digits. Existing presets are not renamed. The rule moved from `PresetBar` to
+  `PresetManager::suggestedUserName()` so a test can reach it.
+- New gate: `checkSuggestedName` in `plugin/src/cli/qa_dec04_checks.h` (run by
+  `broken_source_default_check` and `broken_fx_check`): 6 checks per plugin, all 12 failed on the old
+  rule and pass now.
+- Full tier (Universal Release): ctest 167/167; both panels byte-identical to before; pluginval
+  strictness 10 on both VST3s (`--skip-gui-tests`); verify-bundle ok on all 3 bundles of each
+  plugin; auval passes on both installed AUs. The SAVE box itself was not opened in a host.
+
+## 2026-12-15 - v0.39.0: first signed and notarized release
+
+Releases the 2026-11-19 v0.39.0 entry above together with the four "Unreleased" entries after it
+(2026-11-21, both of 2026-12-05, and 2026-12-15). Nothing in the plugins changed after the last of
+those.
+- The macOS VST3, AU and Standalone apps are signed and notarized by Apple for the first time.
+  Windows and Linux VST3s come from CI and are not code-signed.
+- README: the Install section lists the release files.

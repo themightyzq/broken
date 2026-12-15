@@ -54,9 +54,13 @@ public:
         style (undoButton, "UNDO", "Restores the exact state from before the last RND.",
                [this] { processor.undoRandomize(); });
         undoButton.setEnabled (processor.hasRandomUndo());
-        // screen-reader names: the panel has a second SAVE (tape) and RND (curve)
+        // screen-reader names: the panel has a second SAVE (tape) and RND (curve); the
+        // symbol buttons were read out as "less-than", "greater-than" and "dot dot dot" (AT-128)
         saveButton.setTitle ("SAVE PRESET");
         rndButton.setTitle ("RANDOMIZE");
+        prevButton.setTitle ("Previous preset");
+        nextButton.setTitle ("Next preset");
+        revealButton.setTitle ("Preset actions");
         styleNoAdd (revealButton, "...", "Preset actions: reveal folder, overwrite, rename, delete.",
                [this] { showOverflowMenu(); });
         addAndMakeVisible (revealButtonPad);
@@ -169,7 +173,7 @@ private:
     {
         auto* w = new juce::AlertWindow ("Save preset", "Name your preset:",
                                          juce::MessageBoxIconType::NoIcon);
-        w->addTextEditor ("name", suggestedName(), juce::String());
+        w->addTextEditor ("name", processor.presets.suggestedUserName(), juce::String());
         w->addButton ("Save", 1);
         w->addButton ("Cancel", 0);
         juce::Component::SafePointer<PresetBar> safeThis (this);
@@ -182,14 +186,44 @@ private:
                 // the dialog can outlive this component if the host closes the editor;
                 // never touch a dead this (v0.23)
                 if (safeThis == nullptr) return;
-                juce::String err;
-                if (! safeThis->processor.presets.saveUser (name, err))
-                    juce::AlertWindow::showMessageBoxAsync (
-                        juce::MessageBoxIconType::WarningIcon, "Save failed", err);
-                safeThis->dirtyFlag.store (false);
-                safeThis->dirty = false;
-                safeThis->rebuildMenu();
+                // a USER preset of that name is someone's sound: ask before replacing it (AT-125)
+                if (safeThis->processor.presets.userPresetExists (name))
+                    safeThis->confirmReplace (name);
+                else
+                    safeThis->saveAs (name, false);
             }), false);
+    }
+
+    void confirmReplace (const juce::String& name)
+    {
+        auto* w = new juce::AlertWindow ("Replace preset",
+                                         "A preset named \"" + name.trim() + "\" already exists. "
+                                         "Replace it with the current sound?",
+                                         juce::MessageBoxIconType::QuestionIcon);
+        w->addButton ("Replace", 1);
+        w->addButton ("Cancel", 0);
+        juce::Component::SafePointer<PresetBar> safeThis (this);
+        w->enterModalState (true, juce::ModalCallbackFunction::create (
+            [safeThis, w, name] (int result)
+            {
+                std::unique_ptr<juce::AlertWindow> owned (w);
+                if (result != 1 || safeThis == nullptr) return;
+                safeThis->saveAs (name, true);
+            }), false);
+    }
+
+    void saveAs (const juce::String& name, bool replaceExisting)
+    {
+        juce::String err;
+        if (! processor.presets.saveUser (name, err, replaceExisting))
+        {
+            juce::AlertWindow::showMessageBoxAsync (
+                juce::MessageBoxIconType::WarningIcon, "Save failed", err);
+            return;
+        }
+        dirtyFlag.store (false);
+        dirty = false;
+        rebuildMenu();
     }
 
     // "..." menu (v0.34): folder reveal + USER-preset management. Factory entries show
@@ -285,13 +319,6 @@ private:
             }
             default: return;
         }
-    }
-
-    juce::String suggestedName() const
-    {
-        const int idx = processor.presets.getCurrentIndex();
-        if (idx < 0) return "my sound";
-        return processor.presets.getEntries()[(size_t) idx].name + " edit";
     }
 
     void parameterChanged (const juce::String&, float) override { dirtyFlag.store (true); }

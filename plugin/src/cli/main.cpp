@@ -437,7 +437,7 @@ int main (int argc, char* argv[])
         auto& proc = *procOwner;
         juce::String err;
         if (! proc.loadSampleFile (resolve (raw[1]), err))
-        { std::cerr << "preset-check: " << err << "\n"; return 2; }
+        { std::cerr << "preset-check: cannot read " << raw[1] << ": " << err << "\n"; return 2; }
 
         // the contract: loading a factory preset must not disturb the sample or region
         auto* rs = proc.apvts.getParameter ("sample.regstart");
@@ -733,7 +733,7 @@ int main (int argc, char* argv[])
         auto& proc = *procOwner;
         if (raw[1] != "-"
             && ! proc.loadSampleFile (juce::File::getCurrentWorkingDirectory().getChildFile (raw[1]), err))
-        { std::cerr << "broken_cli error: " << err << "\n"; return 2; }
+        { std::cerr << "broken_cli error: cannot read " << raw[1] << ": " << err << "\n"; return 2; }
         for (int i = 2; i < raw.size(); ++i)
             if (! applySet (proc, raw[i], err))
             { std::cerr << "broken_cli error: " << err << "\n"; return 2; }
@@ -818,7 +818,7 @@ int main (int argc, char* argv[])
 
     if (args.samplePath.isNotEmpty())
         if (! proc.loadSampleFile (resolve (args.samplePath), err))
-        { std::cerr << "broken_cli error: " << err << "\n"; return 2; }
+        { std::cerr << "broken_cli error: cannot read " << resolve (args.samplePath).getFullPathName() << ": " << err << "\n"; return 2; }
 
     proc.setPlayConfigDetails (2, 2, sr, args.blockSize);
     proc.prepareToPlay (sr, args.blockSize);

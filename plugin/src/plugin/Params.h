@@ -54,9 +54,27 @@ inline const juce::StringArray invTypes     { "A", "B" };
 inline const juce::StringArray xfadeShapes  { "Linear", "EqPower" };
 inline const juce::StringArray colourModes  { "Off", "12bit", "8bit" };
 
+// Every float parameter. Typed text ("nan", "inf", "1e999") that does not read as a finite
+// number is refused: the parameter keeps its current value. Without this a host passing
+// "nan" through the parameter's text conversion stored NaN, and every sample the chain made
+// after it was NaN (AT-124). A finite number reads exactly as before (String::getFloatValue).
+// A subclass, not an attribute, so the plain 0..1 parameters and the three id banks are
+// covered too; the parameter's id, range, default and display are unchanged.
+class FiniteFloat : public juce::AudioParameterFloat
+{
+public:
+    using juce::AudioParameterFloat::AudioParameterFloat;
+
+    float getValueForText (const juce::String& text) const override
+    {
+        const float v = text.getFloatValue();
+        return std::isfinite (v) ? convertTo0to1 (v) : convertTo0to1 (get());
+    }
+};
+
 inline APVTS::ParameterLayout createLayout()
 {
-    using P  = juce::AudioParameterFloat;
+    using P  = FiniteFloat;
     using Pc = juce::AudioParameterChoice;
     using Pb = juce::AudioParameterBool;
     using Rng = juce::NormalisableRange<float>;

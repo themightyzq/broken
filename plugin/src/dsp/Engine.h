@@ -34,10 +34,16 @@ struct EngineParams
 
 struct NoteEvent
 {
+    // Note (on/off for `note`), or a MIDI panic at this sample position (AT-139):
+    // AllNotesOff (controller 123) releases every voice as a note-off would, so tails ring
+    // out; AllSoundOff (controller 120) silences everything at once (Engine::reset).
+    enum Kind { Note = 0, AllNotesOff = 1, AllSoundOff = 2 };
+
     int samplePos = 0;
     bool on = false;
     int note = 60;
     float velocity = 1.0f;
+    int kind = Note;
 };
 
 // single-writer tap ring for the tuners: audio thread pushes, GUI copies the most
@@ -82,6 +88,27 @@ public:
         heldNotes.clear();
         heldNotes.reserve (maxHeld);
         prevFlip = false;
+    }
+
+    // Silence: every voice stops at once and every tail (delay, resonator, filter, the
+    // Input stages' delay lines, COLOUR's hold) is cleared, and the held-note stack empties.
+    // The TAPE takes, the sample and the parameters stay: an AU host resets on every
+    // transport stop, which must never cost the user a take (AT-139, AT-140).
+    // Allocation-free; audio thread (or whoever owns process()).
+    void reset() noexcept
+    {
+        for (auto& v : voices) v.reset();
+        colour.reset();
+        heldNotes.clear(); // keeps its reserved capacity
+        // mixCur is left alone: a CC 120 mid-block lands inside process()'s MIX ramp, and
+        // snapping it here would push the ramp past its target for the rest of the block.
+    }
+
+    // Controller 123: every sounding voice goes to its release, as a note-off would.
+    void allNotesOff() noexcept
+    {
+        heldNotes.clear();
+        for (auto& v : voices) v.noteOff();
     }
 
     void setSampleData (const float* d, size_t n, double dsr)
@@ -199,6 +226,8 @@ public:
 private:
     void handleEvent (const NoteEvent& e)
     {
+        if (e.kind == NoteEvent::AllNotesOff) { allNotesOff(); return; }
+        if (e.kind == NoteEvent::AllSoundOff) { reset(); return; }
         if (ep.unison)      handleUnison (e);
         else if (ep.voiceMode == 0) handleMono (e);
         else                handlePoly (e);

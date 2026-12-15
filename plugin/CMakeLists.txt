@@ -4,7 +4,7 @@ if(APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version (universal binaries cannot go below 11.0)")
 endif()
 
-project(Broken VERSION 0.38.0 LANGUAGES C CXX)
+project(Broken VERSION 0.39.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,12 +18,17 @@ FetchContent_Declare(JUCE
   GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(JUCE)
 
+# JUCE fixes carried until a JUCE release has them (cmake/juce-patches/README.md): patched into
+# the downloaded copy in the build folder before anything compiles.
+include(cmake/juce-patches/JucePatches.cmake)
+zq_apply_juce_patches("${juce_SOURCE_DIR}")
+
 # The ZQ SFX house UI (tokens, LookAndFeel, bound controls, embedded OFL fonts). Lifted from
 # this project; must come AFTER JUCE. Pinned by tag: bump deliberately, then re-run
 # broken_ui_snapshot and compare (see CHANGELOG).
 FetchContent_Declare(zqsfx_ui
   GIT_REPOSITORY https://github.com/themightyzq/zqsfx_ui.git
-  GIT_TAG v0.5.0
+  GIT_TAG v0.7.1
   GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(zqsfx_ui)
 
@@ -38,8 +43,7 @@ FetchContent_MakeAvailable(Catch2)
 file(GLOB BROKEN_PRESET_FILES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/snapshots/*.json)
 juce_add_binary_data(BrokenPresets SOURCES ${BROKEN_PRESET_FILES})
 
-# Broken FX ships only "00 Init" (snapshots/fx/) -- the owner authors the rest of that
-# bank separately. A distinct binary-data target so the FX bundle never carries the
+# Broken FX ships its own 15 factory presets (snapshots/fx/, "00 Init" first). A distinct binary-data target so the FX bundle never carries the
 # instrument's presets (they reference sample/cycle/osc params that FX hides).
 file(GLOB BROKEN_FX_PRESET_FILES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/snapshots/fx/*.json)
 juce_add_binary_data(BrokenFXPresets SOURCES ${BROKEN_FX_PRESET_FILES})
@@ -75,6 +79,12 @@ juce_add_plugin(Broken
   NEEDS_MIDI_OUTPUT FALSE
   AU_MAIN_TYPE kAudioUnitType_MusicDevice
   VST3_CATEGORIES Instrument Synth
+  # The Standalone's Input source plays live audio: macOS gives it no input without this (audit X1)
+  # typing a value into a knob (zqsfx_ui 0.7) needs the plugin window to accept keys: without
+  # this the VST3 window ignores them and the AU view refuses focus
+  EDITOR_WANTS_KEYBOARD_FOCUS TRUE
+  MICROPHONE_PERMISSION_ENABLED TRUE
+  MICROPHONE_PERMISSION_TEXT "Broken mangles live audio input when its source is set to Input."
   COPY_PLUGIN_AFTER_BUILD FALSE)
 
 target_sources(Broken PRIVATE ${BROKEN_PLUGIN_SOURCES})
@@ -107,6 +117,12 @@ juce_add_plugin(BrokenFX
   NEEDS_MIDI_OUTPUT FALSE
   AU_MAIN_TYPE kAudioUnitType_Effect
   VST3_CATEGORIES Fx Distortion
+  # Broken FX always processes live input; in the Standalone that is the microphone (audit X1)
+  # typing a value into a knob (zqsfx_ui 0.7) needs the plugin window to accept keys: without
+  # this the VST3 window ignores them and the AU view refuses focus
+  EDITOR_WANTS_KEYBOARD_FOCUS TRUE
+  MICROPHONE_PERMISSION_ENABLED TRUE
+  MICROPHONE_PERMISSION_TEXT "Broken FX mangles live audio input."
   COPY_PLUGIN_AFTER_BUILD FALSE)
 
 target_sources(BrokenFX PRIVATE ${BROKEN_PLUGIN_SOURCES})
@@ -125,7 +141,7 @@ target_sources(broken_cli PRIVATE src/cli/main.cpp ${BROKEN_PLUGIN_SOURCES})
 target_include_directories(broken_cli PRIVATE src)
 # PluginProcessor avoids all JucePlugin_* macros so it compiles unchanged in a console app
 target_compile_definitions(broken_cli PRIVATE
-  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0 BROKEN_FX=0)
+  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0 BROKEN_VERSION="${PROJECT_VERSION}" BROKEN_FX=0)
 # broken_cli compiles the same BROKEN_PLUGIN_SOURCES as Broken, so it must see the same
 # warning flags as the plugin target -- otherwise the "no new warnings" gate is silent
 # whenever only broken_cli is built.
@@ -140,7 +156,8 @@ target_sources(broken_ui_snapshot PRIVATE src/cli/ui_snapshot.cpp ${BROKEN_PLUGI
 target_include_directories(broken_ui_snapshot PRIVATE src)
 target_compile_definitions(broken_ui_snapshot PRIVATE
   JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0
-  BROKEN_VERSION="${PROJECT_VERSION}" BROKEN_FX=0)
+  BROKEN_VERSION="${PROJECT_VERSION}" BROKEN_FX=0
+  ZQSFX_UI_TESTING=1) # zqsfx_ui RestClock test hooks for --house-audit (test tool only, never a plugin)
 target_link_libraries(broken_ui_snapshot
   PRIVATE BrokenPresets zqsfx::ui juce::juce_audio_utils juce::juce_dsp
   PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
@@ -153,7 +170,8 @@ target_sources(broken_fx_ui_snapshot PRIVATE src/cli/ui_snapshot.cpp ${BROKEN_PL
 target_include_directories(broken_fx_ui_snapshot PRIVATE src)
 target_compile_definitions(broken_fx_ui_snapshot PRIVATE
   JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0
-  BROKEN_VERSION="${PROJECT_VERSION}" BROKEN_FX=1)
+  BROKEN_VERSION="${PROJECT_VERSION}" BROKEN_FX=1
+  ZQSFX_UI_TESTING=1) # zqsfx_ui RestClock test hooks for --house-audit (test tool only, never a plugin)
 target_link_libraries(broken_fx_ui_snapshot
   PRIVATE BrokenFXPresets zqsfx::ui juce::juce_audio_utils juce::juce_dsp
   PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
@@ -171,6 +189,10 @@ target_link_libraries(broken_tests PRIVATE Catch2::Catch2WithMain juce::juce_rec
 include(CTest)
 include(Catch)
 catch_discover_tests(broken_tests)
+
+# juce_vst3_oversized_block (macOS): JUCE's VST3 layer must refuse a block bigger than the host
+# announced instead of writing past its buffers (cmake/juce-patches/README.md).
+zq_add_vst3_oversize_test()
 
 # --- user-preset folder + legacy migration tests (2026-10-01): juce_core only, temp
 # directories only (never the real per-user folders). Separate targets because broken_tests
@@ -201,11 +223,24 @@ juce_add_console_app(broken_fx_check PRODUCT_NAME "broken_fx_check")
 target_sources(broken_fx_check PRIVATE src/cli/fx_check.cpp ${BROKEN_PLUGIN_SOURCES})
 target_include_directories(broken_fx_check PRIVATE src)
 target_compile_definitions(broken_fx_check PRIVATE
-  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0 BROKEN_FX=1)
+  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0 BROKEN_VERSION="${PROJECT_VERSION}" BROKEN_FX=1)
 target_link_libraries(broken_fx_check
   PRIVATE BrokenFXPresets zqsfx::ui juce::juce_audio_utils juce::juce_dsp
   PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 add_test(NAME broken_fx_check COMMAND broken_fx_check)
+
+# --- broken_fx_automation_check: AT-74 plugin-level gate. Moves Pitch, Fine and Mod Amount
+# 0 -> 1 over 2 s on a default Broken FX instance, host-style at 333 and 256 samples a block,
+# and fails if the output steps at the block boundaries.
+juce_add_console_app(broken_fx_automation_check PRODUCT_NAME "broken_fx_automation_check")
+target_sources(broken_fx_automation_check PRIVATE src/cli/fx_automation_check.cpp ${BROKEN_PLUGIN_SOURCES})
+target_include_directories(broken_fx_automation_check PRIVATE src)
+target_compile_definitions(broken_fx_automation_check PRIVATE
+  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0 BROKEN_VERSION="${PROJECT_VERSION}" BROKEN_FX=1)
+target_link_libraries(broken_fx_automation_check
+  PRIVATE BrokenFXPresets zqsfx::ui juce::juce_audio_utils juce::juce_dsp
+  PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+add_test(NAME broken_fx_automation_check COMMAND broken_fx_automation_check)
 
 # --- broken_source_default_check: console-app gate for the instrument build's context
 # default (fresh VST3/AU/Standalone instance opens on white noise; Undefined wrapper keeps
@@ -214,7 +249,7 @@ juce_add_console_app(broken_source_default_check PRODUCT_NAME "broken_source_def
 target_sources(broken_source_default_check PRIVATE src/cli/source_default_check.cpp ${BROKEN_PLUGIN_SOURCES})
 target_include_directories(broken_source_default_check PRIVATE src)
 target_compile_definitions(broken_source_default_check PRIVATE
-  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0 BROKEN_FX=0)
+  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0 BROKEN_VERSION="${PROJECT_VERSION}" BROKEN_FX=0)
 target_link_libraries(broken_source_default_check
   PRIVATE BrokenPresets zqsfx::ui juce::juce_audio_utils juce::juce_dsp
   PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
@@ -230,6 +265,12 @@ if(APPLE)
   # every slider is a house Dial: keyboard focus, arrow and Shift+arrow, double-click default
   add_test(NAME broken_ui_slider_audit COMMAND broken_ui_snapshot --slider-audit)
   add_test(NAME broken_fx_ui_slider_audit COMMAND broken_fx_ui_snapshot --slider-audit)
+  # every focusable control shows the house keyboard focus ring (zqsfx::ui::enableFocusRings)
+  add_test(NAME broken_ui_focus_audit COMMAND broken_ui_snapshot --focus-audit)
+  add_test(NAME broken_fx_ui_focus_audit COMMAND broken_fx_ui_snapshot --focus-audit)
+  # the House first wave (zqsfx_ui 0.7): mark, update notice, About box, resting displays
+  add_test(NAME broken_ui_house_audit COMMAND broken_ui_snapshot --house-audit)
+  add_test(NAME broken_fx_ui_house_audit COMMAND broken_fx_ui_snapshot --house-audit)
 endif()
 
 # --- broken_control_audit / broken_fx_control_audit: headless control-wiring audit.
@@ -241,7 +282,7 @@ juce_add_console_app(broken_control_audit PRODUCT_NAME "broken_control_audit")
 target_sources(broken_control_audit PRIVATE src/cli/control_audit.cpp ${BROKEN_PLUGIN_SOURCES})
 target_include_directories(broken_control_audit PRIVATE src)
 target_compile_definitions(broken_control_audit PRIVATE
-  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0 BROKEN_FX=0)
+  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0 BROKEN_VERSION="${PROJECT_VERSION}" BROKEN_FX=0)
 target_link_libraries(broken_control_audit
   PRIVATE BrokenPresets zqsfx::ui juce::juce_audio_utils juce::juce_dsp
   PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
@@ -250,7 +291,7 @@ juce_add_console_app(broken_fx_control_audit PRODUCT_NAME "broken_fx_control_aud
 target_sources(broken_fx_control_audit PRIVATE src/cli/control_audit.cpp ${BROKEN_PLUGIN_SOURCES})
 target_include_directories(broken_fx_control_audit PRIVATE src)
 target_compile_definitions(broken_fx_control_audit PRIVATE
-  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0 BROKEN_FX=1)
+  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0 BROKEN_VERSION="${PROJECT_VERSION}" BROKEN_FX=1)
 target_link_libraries(broken_fx_control_audit
   PRIVATE BrokenFXPresets zqsfx::ui juce::juce_audio_utils juce::juce_dsp
   PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)

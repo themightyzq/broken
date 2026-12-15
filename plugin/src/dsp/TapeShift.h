@@ -5,6 +5,7 @@
 // raised-cosine handoff before it can collide with the write head. The residual
 // warble/pitch-flutter at hand-offs is the era's rotating-head artifact, kept.
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <vector>
@@ -31,6 +32,8 @@ public:
         w = 0;
         tapPhase = 0.0;
         ratio = 1.0;
+        bypassMix = 1.0f;
+        snapBypass = true;
     }
 
     void setSemitones (float st)
@@ -41,8 +44,16 @@ public:
 
     float processSample (float x)
     {
-        // exact bypass at unity so null/unity gates stay bit-true
-        if (std::abs (semis) < 0.01f)
+        // exact bypass at unity so null/unity gates stay bit-true. Crossing the 0.01 st
+        // threshold fades between the bypass and the delayed tape read over fadeSamples
+        // (AT-74): swapping instantly jumped between zero delay and a ~10 ms delay.
+        const bool wantBypass = std::abs (semis) < 0.01f;
+        if (snapBypass) { bypassMix = wantBypass ? 1.0f : 0.0f; snapBypass = false; }
+        const float fadeStep = (float) (1.0 / std::max (1.0, fadeSamples));
+        if (wantBypass) bypassMix = std::min (1.0f, bypassMix + fadeStep);
+        else            bypassMix = std::max (0.0f, bypassMix - fadeStep);
+
+        if (wantBypass && bypassMix >= 1.0f)
         {
             buf[(size_t) w] = x;           // keep the tape warm for click-free engage
             w = (w + 1) % (int) buf.size();
@@ -93,7 +104,7 @@ public:
         tapPhase += 1.0 / windowSamples;
         if (tapPhase >= 1.0) tapPhase -= 1.0;
         w = (w + 1) % (int) buf.size();
-        return y;
+        return bypassMix > 0.0f ? bypassMix * x + (1.0f - bypassMix) * y : y;
     }
 
 private:
@@ -105,5 +116,7 @@ private:
     double tapPhase = 0.0;
     double ratio = 1.0;
     float semis = 0.0f;
+    float bypassMix = 1.0f;   // 1 = exact bypass, 0 = delayed tape read
+    bool  snapBypass = true;  // first sample after reset() takes its state without fading
 };
 } // namespace broken::dsp
